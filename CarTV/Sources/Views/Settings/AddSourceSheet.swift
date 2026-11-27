@@ -21,7 +21,9 @@ public struct AddSourceSheet: View {
     @State private var isCheckingPlex: Bool = false
     @State private var plexStatusMessage: String?
     
-    public init() {}
+    public init(initialTab: Int = 0) {
+        self._selectedTab = State(initialValue: initialTab)
+    }
     
     public var body: some View {
         NavigationStack {
@@ -282,6 +284,12 @@ public struct AddSourceSheet: View {
                             .disabled(isSubmitDisabled || isSubmitting)
                     }
                 }
+            }
+            .onAppear {
+                playlistStore.errorMessage = nil
+            }
+            .onChange(of: selectedTab) { _ in
+                playlistStore.errorMessage = nil
             }
         }
     }

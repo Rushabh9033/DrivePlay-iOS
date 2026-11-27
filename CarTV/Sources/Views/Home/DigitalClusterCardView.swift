@@ -2,8 +2,8 @@ import SwiftUI
 
 public struct DigitalClusterCardView: View {
     @ObservedObject var hud: SatelliteHUDService
+    public var onOpenCockpit: (() -> Void)? = nil
     @State private var isPulsing: Bool = false
-    @State private var navigateToCockpit: Bool = false
     
     // Core Automotive Green & Dark Black Color Palette
     private let neonGreen = Color(red: 0.0, green: 1.0, blue: 0.53) // #00FF87 Electric Neon Green
@@ -11,8 +11,9 @@ public struct DigitalClusterCardView: View {
     private let darkBgTop = Color(red: 0.04, green: 0.05, blue: 0.04)
     private let darkBgBottom = Color(red: 0.01, green: 0.015, blue: 0.01)
     
-    public init(hud: SatelliteHUDService) {
+    public init(hud: SatelliteHUDService, onOpenCockpit: (() -> Void)? = nil) {
         self.hud = hud
+        self.onOpenCockpit = onOpenCockpit
     }
     
     public var body: some View {
@@ -152,10 +153,11 @@ public struct DigitalClusterCardView: View {
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
         .onTapGesture {
-            navigateToCockpit = true
-        }
-        .navigationDestination(isPresented: $navigateToCockpit) {
-            SatelliteHUDView()
+            if let onOpenCockpit {
+                onOpenCockpit()
+            } else {
+                AppTabSelection.shared.tab = .cockpit
+            }
         }
         .background(
             ZStack {
@@ -341,83 +343,90 @@ public struct DigitalClusterCardView: View {
                     .frame(width: 82, height: 82)
                     .overlay(
                         Circle()
-                            .stroke(neonGreen.opacity(0.2), lineWidth: 1)
+                            .stroke(neonGreen.opacity(0.25), lineWidth: 1)
                     )
+
+                // Top 12-o'clock Lubber Mark (shows direction phone/vehicle faces)
+                NeedleTriangle()
+                    .fill(neonGreen)
+                    .frame(width: 6, height: 5)
+                    .rotationEffect(.degrees(180))
+                    .offset(y: -39)
                 
-                // Rotating Compass Dial Rose (Rotates with Vehicle/Phone Heading)
+                // Rotating Compass Dial Rose + Real Red/White Magnetic Needle
                 ZStack {
                     // 12 Fine Graduation Ticks
                     ForEach(0..<12) { i in
                         Rectangle()
-                            .fill(i % 3 == 0 ? neonGreen.opacity(0.7) : Color.white.opacity(0.18))
+                            .fill(i == 0 ? Color.red.opacity(0.9) : (i % 3 == 0 ? neonGreen.opacity(0.7) : Color.white.opacity(0.22)))
                             .frame(width: i % 3 == 0 ? 1.5 : 1, height: i % 3 == 0 ? 6 : 3.5)
                             .offset(y: -35)
                             .rotationEffect(.degrees(Double(i) * 30))
                     }
                     
-                    // Cardinal Direction Points
+                    // Cardinal Direction Points (counter-rotated so letters stay upright)
                     Text("N")
                         .font(.system(size: 9, weight: .black, design: .monospaced))
-                        .foregroundColor(Color(red: 1.0, green: 0.28, blue: 0.28))
+                        .foregroundColor(Color(red: 1.0, green: 0.25, blue: 0.25))
+                        .rotationEffect(.degrees(-hud.compassRoseRotationDegrees))
                         .offset(y: -25)
                     
                     Text("S")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.7))
+                        .foregroundColor(.white.opacity(0.85))
+                        .rotationEffect(.degrees(-hud.compassRoseRotationDegrees))
                         .offset(y: 25)
                     
                     Text("E")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.7))
+                        .foregroundColor(.white.opacity(0.85))
+                        .rotationEffect(.degrees(-hud.compassRoseRotationDegrees))
                         .offset(x: 25)
                     
                     Text("W")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.7))
+                        .foregroundColor(.white.opacity(0.85))
+                        .rotationEffect(.degrees(-hud.compassRoseRotationDegrees))
                         .offset(x: -25)
-                    
-                }
-                .rotationEffect(.degrees(hud.compassRoseRotationDegrees))
-                .animation(.linear(duration: 0.8), value: hud.compassRoseRotationDegrees)
-                // The needle is **fixed**: it points the way the car faces and
-                // the rose turns under it. A needle inside the rose turns with
-                // it and always says north.
-                //
-                // It is **green**, not red: red is the rose's own "N", and a
-                // red needle that always points up says "north" while the
-                // letters say something else — which is what made the compass
-                // look wrong.
-                VStack(spacing: 0) {
-                    // The pointer: the way the car faces (Neon Green)
-                    NeedleTriangle()
-                        .fill(
-                            LinearGradient(
-                                colors: [neonGreen, emeraldGlow],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: 7, height: 16)
-                        .shadow(color: neonGreen.opacity(0.8), radius: 3)
 
-                    // Center Pivot Dot (Neon Green)
+                    // Real Magnetic Compass Needle (Red = North, White = South)
+                    VStack(spacing: 0) {
+                        NeedleTriangle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color(red: 0.96, green: 0.16, blue: 0.18), Color(red: 0.72, green: 0.08, blue: 0.10)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .frame(width: 7, height: 17)
+                            .shadow(color: Color.red.opacity(0.55), radius: 2)
+
+                        NeedleTriangle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.white, Color(white: 0.82)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .frame(width: 7, height: 17)
+                            .rotationEffect(.degrees(180))
+                            .shadow(color: Color.white.opacity(0.3), radius: 1)
+                    }
+
+                    // Metallic Center Pivot Cap
                     Circle()
-                        .fill(neonGreen)
-                        .frame(width: 5, height: 5)
-                        .shadow(color: neonGreen.opacity(0.9), radius: 3)
-
-                    // South Needle (Dark Emerald Tail)
-                    NeedleTriangle()
-                        .fill(
-                            LinearGradient(
-                                colors: [neonGreen.opacity(0.4), emeraldGlow],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
+                        .fill(Color(white: 0.2))
+                        .frame(width: 6, height: 6)
+                        .overlay(
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 3, height: 3)
                         )
-                        .frame(width: 7, height: 16)
-                        .rotationEffect(.degrees(180))
                 }
+                .frame(width: 82, height: 82)
+                .rotationEffect(.degrees(hud.compassRoseRotationDegrees))
 
                 // Heading Digital Readout Badge at Center Bottom (Pitch Black with Neon Green Text)
                 VStack {

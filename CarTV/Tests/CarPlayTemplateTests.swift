@@ -175,11 +175,6 @@ final class CarPlayTabTests: XCTestCase {
         func togglePlayback() { playbackToggled = true }
         func startScreenShare() { shareStarted = true }
         func stopScreenShare() { shareStopped = true }
-        func openBrowser(url: URL?) {}
-        func closeBrowser() {}
-        func pushBrowserAddressBar() {}
-        func pushCurrentPageLinks() {}
-        func pushCurrentPageInputs() {}
     }
 
     private func channel(_ name: String, group: String, logo: String? = nil) -> Channel {
@@ -214,16 +209,37 @@ final class CarPlayTabTests: XCTestCase {
         return false
     }
 
-    /// AC55: the car's screen is a tab bar with the tabs Home, Favorites, Cast, and Browser —
+    /// AC55: the car's screen is a tab bar with the tabs Home, Favorites, Cast, and Mirror —
     /// every one of them carries its own title and icon.
     func test_AC55_the_car_screen_is_a_tab_bar_with_three_tabs() {
-        XCTAssertEqual(CarPlayTab.allCases.map(\.rawValue), ["Home", "Favorites", "Cast", "Browser"])
+        XCTAssertEqual(CarPlayTab.allCases.map(\.rawValue), ["Home", "Favorites", "Cast", "Mirror"])
 
         for tab in CarPlayTab.allCases {
             let template = CarPlaySceneDelegate.makeTemplate(tab: tab, sections: [])
             XCTAssertEqual(template.tabTitle, tab.rawValue)
             XCTAssertNotNil(template.tabImage, "the tab \(tab.rawValue) has no icon")
         }
+    }
+
+    func test_mirror_tab_sections_and_auto_redirect_on_share_start() {
+        let idleSections = CarPlayTemplates.mirrorSections(
+            state: CarPlayCastState(share: .idle),
+            owner: nil,
+            prefersVideo: true
+        )
+        XCTAssertEqual(idleSections.first?.items.count, 1)
+        XCTAssertEqual((idleSections.first?.items.first as? CPListItem)?.text, "Start Screen Mirroring")
+
+        let sharingSections = CarPlayTemplates.mirrorSections(
+            state: CarPlayCastState(share: .sharing, shareURL: "http://192.168.1.10:5000/tok/live.m3u8"),
+            owner: nil,
+            prefersVideo: true
+        )
+        let texts = (sharingSections.first?.items as? [CPListItem])?.compactMap(\.text) ?? []
+        XCTAssertEqual(texts, ["Live iPhone Screen", "Stop Mirroring"])
+        XCTAssertTrue(CarPlaySceneDelegate.shouldRedirectToMirroring(from: .idle, to: .sharing))
+        XCTAssertTrue(CarPlaySceneDelegate.shouldRedirectToMirroring(from: .starting, to: .sharing))
+        XCTAssertFalse(CarPlaySceneDelegate.shouldRedirectToMirroring(from: .sharing, to: .sharing))
     }
 
     /// AC56: the Home tab shows the whole playlist under "All" — with the count
@@ -434,11 +450,10 @@ final class CarPlayTabTests: XCTestCase {
             CarPlaySceneDelegate.makeTemplate(tab: $0, sections: [])
         })
 
-        // Four tabs: Home, Favorites, Cast and Browser. (The expectation said
-        // three — the count was never updated when the Browser tab arrived.)
+        // Four tabs: Home, Favorites, Cast, and Mirror.
         XCTAssertEqual(bar.templates.count, 4)
         XCTAssertEqual(bar.templates.map { $0.tabTitle },
-                       ["Home", "Favorites", "Cast", "Browser"])
+                       ["Home", "Favorites", "Cast", "Mirror"])
         for template in bar.templates {
             XCTAssertTrue(template is CPListTemplate,
                           "a tab that is not a list takes the app down")
@@ -1007,7 +1022,5 @@ final class CarPlayResponsivenessTests: XCTestCase {
         // The car's own scene delegate has to be the class the app builds.
         XCTAssertTrue(NSClassFromString("CarTV.CarPlaySceneDelegate") === CarPlaySceneDelegate.self,
                       "the manifest asks for CarTV.CarPlaySceneDelegate, which is not the app's delegate")
-        XCTAssertTrue(NSClassFromString("CarTV.CarPlayWindowSceneDelegate") === CarPlayWindowSceneDelegate.self,
-                      "the manifest asks for CarTV.CarPlayWindowSceneDelegate, which is not the app's delegate")
     }
 }

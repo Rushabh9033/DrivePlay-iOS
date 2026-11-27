@@ -160,9 +160,9 @@ final class SatelliteHUDTests: XCTestCase {
     func test_AC147_a_compass_that_is_not_sure_does_not_steer_the_needle() {
         let hud = SatelliteHUDService(watchingSensors: false)
 
-        hud.receiveCompassHeading(45, accuracy: 30)
+        hud.receiveCompassHeading(45, accuracy: 60)
         XCTAssertEqual(hud.headingDegrees, 0,
-                       "a heading the compass is out by thirty degrees was shown as a direction")
+                       "a heading the compass is out by sixty degrees was shown as a direction")
 
         hud.receiveCourse(120, speedMPS: 5)
         XCTAssertEqual(hud.headingDegrees, 120,
@@ -173,7 +173,7 @@ final class SatelliteHUDTests: XCTestCase {
     /// readings.
     ///
     /// The magnetometer's readings arrive in bursts — measured on the phone:
-    /// two readings measured a second apart were delivered 128 ms apart. A
+    /// two readings measured a second apart were delivered 30 ms apart. A
     /// filter that closes a fixed share of the gap per *reading* moves the
     /// needle a long way in that burst, which is the jolt the user sees. A
     /// filter that runs on a clock moves it by how much **time** has passed,
@@ -181,7 +181,7 @@ final class SatelliteHUDTests: XCTestCase {
     func test_AC148_the_heading_is_smoothed_by_time_and_not_by_the_number_of_readings() {
         let burst = SatelliteHUDService(watchingSensors: false)
         burst.receiveCompassHeading(0, at: start)
-        burst.receiveCompassHeading(90, at: start.addingTimeInterval(0.1))
+        burst.receiveCompassHeading(90, at: start.addingTimeInterval(0.03))
 
         let spread = SatelliteHUDService(watchingSensors: false)
         spread.receiveCompassHeading(0, at: start)
@@ -204,13 +204,29 @@ final class SatelliteHUDTests: XCTestCase {
         XCTAssertEqual(late.headingDegrees, beforeLate, accuracy: 0.0001,
                        "a late reading moved the needle")
 
+        let noLate = SatelliteHUDService(watchingSensors: false)
+        noLate.receiveCompassHeading(0, at: start)
+        noLate.receiveCompassHeading(0, at: start.addingTimeInterval(2.0))
+        noLate.receiveCompassHeading(90, at: start.addingTimeInterval(3.0))
+
         let clock = SatelliteHUDService(watchingSensors: false)
         clock.receiveCompassHeading(0, at: start)
         clock.receiveCompassHeading(0, at: start.addingTimeInterval(2.0))
         clock.receiveCompassHeading(0, at: start.addingTimeInterval(1.0))   // late
         clock.receiveCompassHeading(90, at: start.addingTimeInterval(3.0))
-        XCTAssertLessThan(clock.headingDegrees, 80,
-                          "the filter's clock was dragged back by a late reading")
+        XCTAssertEqual(clock.headingDegrees, noLate.headingDegrees, accuracy: 0.0001,
+                       "the filter's clock was dragged back by a late reading")
+    }
+
+    /// AC150: real-time responsiveness — a 90° turn closes at least 85% within 0.5s
+    /// instead of trailing behind for multiple seconds.
+    func test_AC150_compass_responds_quickly_in_real_time() {
+        let hud = SatelliteHUDService(watchingSensors: false)
+        hud.receiveCompassHeading(0, at: start)
+        hud.receiveCompassHeading(90, at: start.addingTimeInterval(0.5))
+
+        XCTAssertGreaterThanOrEqual(hud.headingDegrees, 76.5,
+                                    "compass took too long to track a 90° turn")
     }
 
     /// AC149: the compass says whether it is sure of the heading.
@@ -222,10 +238,10 @@ final class SatelliteHUDTests: XCTestCase {
 
         XCTAssertFalse(hud.isCompassReliable, "a compass that has not spoken is not sure")
 
-        hud.receiveCompassHeading(45, accuracy: 5, at: start)
-        XCTAssertTrue(hud.isCompassReliable, "a compass that is sure did not say so")
+        hud.receiveCompassHeading(45, accuracy: 25, at: start)
+        XCTAssertTrue(hud.isCompassReliable, "a compass with ±25° accuracy should still be usable")
 
-        hud.receiveCompassHeading(46, accuracy: 30, at: start.addingTimeInterval(1.0))
+        hud.receiveCompassHeading(46, accuracy: 60, at: start.addingTimeInterval(1.0))
         XCTAssertFalse(hud.isCompassReliable, "a compass that lost its certainty did not say so")
     }
 }

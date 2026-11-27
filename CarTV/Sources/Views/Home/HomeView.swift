@@ -24,6 +24,7 @@ public struct HomeView: View {
     }
     
     @State private var activeSheet: ActiveHomeSheet? = nil
+    @State private var showCockpitDestination: Bool = false
     
     public init() {}
     
@@ -47,8 +48,18 @@ public struct HomeView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("DrivePlay")
+        .navigationDestination(isPresented: $showCockpitDestination) {
+            SatelliteHUDView()
+        }
         .searchable(text: $playlistStore.searchQuery, prompt: "Search channels and videos")
         .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink(destination: FavoritesView()) {
+                    Image(systemName: playlistStore.favoriteChannels.isEmpty ? "heart" : "heart.fill")
+                        .foregroundColor(playlistStore.favoriteChannels.isEmpty ? .primary : .red)
+                }
+                .accessibilityLabel("Favorites")
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     activeSheet = .addSource
@@ -98,7 +109,9 @@ public struct HomeView: View {
     // MARK: - Cockpit Telemetry Section
     private var cockpitTelemetrySection: some View {
         Section {
-            DigitalClusterCardView(hud: hud)
+            DigitalClusterCardView(hud: hud) {
+                showCockpitDestination = true
+            }
                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)

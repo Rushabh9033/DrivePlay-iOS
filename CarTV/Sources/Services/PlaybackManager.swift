@@ -102,6 +102,7 @@ public final class PlaybackManager: ObservableObject {
     private var likelyToKeepUpObserver: NSKeyValueObservation?
     private var timeControlObserver: NSKeyValueObservation?
     private var externalPlaybackObserver: NSKeyValueObservation?
+    private var presentationSizeObserver: NSKeyValueObservation?
     /// The output the frames are drawn into when the phone shows no picture.
     private let videoOutput = VideoOutputHost()
     private var cancellables = Set<AnyCancellable>()
@@ -162,6 +163,7 @@ public final class PlaybackManager: ObservableObject {
         // the car. Any other channel ends the file's server.
         vaultServer?.stop()
         vaultServer = nil
+        isScreenShare = false
         var assetURL = channel.streamURL
         if channel.streamURL.isFileURL {
             if let server = VaultFileServer(fileURL: channel.streamURL), let served = server.start() {
@@ -290,10 +292,14 @@ public final class PlaybackManager: ObservableObject {
         // The vault's file is not played any more: its server goes with it.
         vaultServer?.stop()
         vaultServer = nil
+        setupAudioSession()
 
         let playerItem = AVPlayerItem(url: url)
         resetMediaSelectionState()
-        playerItem.preferredForwardBufferDuration = 1.0
+        playerItem.preferredForwardBufferDuration = 0.2
+        playerItem.automaticallyPreservesTimeOffsetFromLive = true
+        playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        carPlaybackLog.info("DRIVEPLAY [handoff 3/5] AVPlayerItem created for screen share: \(url.absoluteString, privacy: .public)")
 
         let player: AVPlayer
         if let existing = self.player {
@@ -304,6 +310,7 @@ public final class PlaybackManager: ObservableObject {
         }
         player.allowsExternalPlayback = true
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        player.automaticallyWaitsToMinimizeStalling = false
         player.replaceCurrentItem(with: playerItem)
 
         currentChannel = Channel(
@@ -362,13 +369,14 @@ public final class PlaybackManager: ObservableObject {
 
     // MARK: - The minimised player
 
-    /// True while the phone shows the minimised player — the bar at the
-    /// bottom of the screen.
-    ///
-    /// The bar is the phone's own player while the video is playing: the phone
-    /// draws no picture of its own, so the frames go into the app's offscreen
-    /// output and the car's display can still take them.
-    public var showsMiniPlayer: Bool { presentationMode == .mini && currentChannel != nil }
+    /// True while the phone shows the minimised YouTube-style player bar —
+    /// either because the docked player was minimised or because playback was
+    /// started/moved to CarPlay (`presentationMode == .hidden`) for a regular
+    /// channel/video rather than a screen share.
+    public var showsMiniPlayer: Bool {
+        guard currentChannel != nil, player != nil, !isScreenShare else { return false }
+        return presentationMode == .mini || presentationMode == .hidden
+    }
 
     /// Collapses the player into the bar at the bottom.
     ///
@@ -380,7 +388,7 @@ public final class PlaybackManager: ObservableObject {
 
     /// Brings the minimised player back to the full screen.
     public func expandFromMiniBar() {
-        guard presentationMode == .mini else { return }
+        guard showsMiniPlayer else { return }
         presentationMode = .docked
     }
 
@@ -523,6 +531,14 @@ public final class PlaybackManager: ObservableObject {
                   self.pictureIntent == .car,
                   self.isCarConnected,
                   !self.isPlayingOnCar else { return }
+            if self.isScreenShare {
+                carPlaybackLog.info("scheduleReoffers: isScreenShare=true, avoiding tear-down of live stream")
+                return
+            }
+            if self.player?.timeControlStatus == .playing || (self.player?.rate ?? 0) > 0 {
+                carPlaybackLog.info("scheduleReoffers: player is already playing (rate=\(self.player?.rate ?? 0)), skipping re-offer")
+                return
+            }
             self.offerPictureToTheCar()
             self.scheduleReoffers(generation: generation, gapIndex: gapIndex + 1)
         }
@@ -541,6 +557,12 @@ public final class PlaybackManager: ObservableObject {
         offerCount += 1
         p.allowsExternalPlayback = true
         updateNowPlayingInfo()
+        if isScreenShare {
+            carPlaybackLog.info("offerPictureToTheCar: isScreenShare=true, keeping current stream item intact")
+            p.play()
+            isPlaying = true
+            return
+        }
         if let item = p.currentItem {
             // The offer brings the picture to the car again, so the system
             // looks at the route again — and **attaching an item that is
@@ -695,9 +717,11 @@ public final class PlaybackManager: ObservableObject {
         videoOutput.detach()
         vaultServer?.stop()
         vaultServer = nil
+        isScreenShare = false
         player?.pause()
         player = nil
         currentChannel = nil
+        isScreenShare = false
         // The picture is not on the car any more: the same entry point the
         // system's own answer goes through.
         systemSaysPictureIsOnCar(false)
@@ -720,7 +744,11 @@ public final class PlaybackManager: ObservableObject {
     
     public func enterLandscapeFullscreen() {
         presentationMode = .fullscreen
-        setOrientation(.landscapeRight)
+        // UIDeviceOrientation.landscapeLeft maps to UIInterfaceOrientation.landscapeRight and vice versa.
+        let mask: UIInterfaceOrientationMask = (DeviceOrientationMonitor.shared.orientation == .landscapeRight)
+            ? .landscapeLeft
+            : .landscapeRight
+        setOrientation(mask)
     }
     
     /// Leaves the fullscreen player.
@@ -738,11 +766,21 @@ public final class PlaybackManager: ObservableObject {
     }
     
     public func setOrientation(_ orientation: UIInterfaceOrientationMask) {
+        if orientation == .portrait {
+            AppDelegate.orientationLock = .portrait
+        } else {
+            AppDelegate.orientationLock = [.landscapeLeft, .landscapeRight]
+        }
+
         if #available(iOS 16.0, *) {
-            if let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let phoneScene = scenes.first(where: { $0.session.role == .windowApplication }) ?? scenes.first
+            if let windowScene = phoneScene {
+                let rootVC = windowScene.keyWindow?.rootViewController ?? windowScene.windows.first?.rootViewController
+                rootVC?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                rootVC?.presentedViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
                 let geometryUpdate = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: orientation)
                 windowScene.requestGeometryUpdate(geometryUpdate) { _ in }
-                windowScene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
             }
         } else {
             let orientationValue: Int
@@ -765,6 +803,8 @@ public final class PlaybackManager: ObservableObject {
         timeControlObserver = nil
         statusObserver?.invalidate()
         statusObserver = nil
+        presentationSizeObserver?.invalidate()
+        presentationSizeObserver = nil
         externalPlaybackObserver?.invalidate()
         externalPlaybackObserver = nil
         if let token = timeObserverToken {
@@ -825,7 +865,7 @@ public final class PlaybackManager: ObservableObject {
         timeControlObserver = player?.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                NSLog("DRIVEPLAY timeControlStatus: %ld", p.timeControlStatus.rawValue)
+                carPlaybackLog.info("DRIVEPLAY [handoff 5/5] car playback state: timeControlStatus=\(p.timeControlStatus.rawValue) isExternalPlaybackActive=\(p.isExternalPlaybackActive) isPlayingOnCar=\(self.isPlayingOnCar)")
                 switch p.timeControlStatus {
                 case .waitingToPlayAtSpecifiedRate:
                     self.isBuffering = true
@@ -846,14 +886,33 @@ public final class PlaybackManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 let active = p.isExternalPlaybackActive
-                carPlaybackLog.info("the system says the picture is on the car: \(active)")
+                carPlaybackLog.info("DRIVEPLAY [handoff 5/5] car playback state: isExternalPlaybackActive=\(active) (system says picture is on car)")
                 self.systemSaysPictureIsOnCar(active)
+            }
+        }
+
+        presentationSizeObserver = item.observe(\.presentationSize, options: [.new, .initial]) { [weak self] itm, _ in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let size = itm.presentationSize
+                let trackCount = itm.tracks.count
+                carPlaybackLog.info("DRIVEPLAY AVPlayerItem presentationSize: \(size.width)x\(size.height) (tracks: \(trackCount))")
+                if size.width > 0 && size.height > 0 {
+                    carPlaybackLog.info("DRIVEPLAY DECODED VIDEO TRACK ACTIVE: presentationSize=\(size.width)x\(size.height)")
+                } else {
+                    carPlaybackLog.warning("DRIVEPLAY WARNING: presentationSize is .zero (no decoded video track yet)")
+                }
+                for (idx, trk) in itm.tracks.enumerated() {
+                    let mediaType = trk.assetTrack?.mediaType.rawValue ?? "unknown"
+                    carPlaybackLog.info("DRIVEPLAY Track[\(idx)]: type=\(mediaType) isEnabled=\(trk.isEnabled) currentRate=\(trk.currentVideoFrameRate)")
+                }
             }
         }
 
         statusObserver = item.observe(\.status, options: [.new]) { [weak self] itm, _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                carPlaybackLog.info("DRIVEPLAY [handoff 3/5] AVPlayerItem status changed to: \(itm.status.rawValue) (0=unknown, 1=readyToPlay, 2=failed), presentationSize: \(itm.presentationSize.width)x\(itm.presentationSize.height)")
                 if itm.status == .readyToPlay {
                     // Only dismiss buffering if stream has actually started rendering
                     if self.player?.timeControlStatus == .playing && self.currentTime > 0.05 {
@@ -871,17 +930,32 @@ public final class PlaybackManager: ObservableObject {
                     self.loadMediaSelectionTracks(item: itm)
                     // Guarantee player begins rendering immediately upon readyToPlay
                     self.player?.play()
+
+                    if let errorLog = itm.errorLog(), !errorLog.events.isEmpty {
+                        for ev in errorLog.events {
+                            carPlaybackLog.error("DRIVEPLAY AVPlayerItem errorLog: URI=\(ev.uri ?? "nil") status=\(ev.errorStatusCode) comment=\(ev.errorComment ?? "")")
+                        }
+                    }
+                    if let accessLog = itm.accessLog(), let last = accessLog.events.last {
+                        carPlaybackLog.info("DRIVEPLAY AVPlayerItem accessLog: URI=\(last.uri ?? "nil") durationWatched=\(last.durationWatched) observedBitrate=\(last.observedBitrate) bytes=\(last.numberOfBytesTransferred)")
+                    }
                 } else if itm.status == .failed {
                     self.isBuffering = false
                     self.isPlaying = false
-                    // Say why the picture is not there — a silent failure is the
-                    // one nobody can act on. The error carries the stream URL,
-                    // and the stream URL carries the account's token, so
-                    // neither is logged as it is.
-                    let failure = itm.error.map { $0 as NSError }
-                    NSLog("DRIVEPLAY playback failed: %@ %ld — %@",
-                          failure?.domain ?? "?", failure?.code ?? 0,
-                          (itm.asset as? AVURLAsset).map { CredentialRedactor.safeForLog($0.url) } ?? "<no URL>")
+                    let failure = itm.error as NSError?
+                    let urlStr = (itm.asset as? AVURLAsset).map { CredentialRedactor.safeForLog($0.url) } ?? "<no URL>"
+                    carPlaybackLog.error("DRIVEPLAY playback failed: \(failure?.domain ?? "?", privacy: .public) \(failure?.code ?? 0) — \(urlStr, privacy: .public)")
+                    if let err = failure {
+                        carPlaybackLog.error("DRIVEPLAY error userInfo: \(err.userInfo.description, privacy: .public)")
+                        if let underlying = err.userInfo[NSUnderlyingErrorKey] as? NSError {
+                            carPlaybackLog.error("DRIVEPLAY underlying error: \(underlying.domain, privacy: .public) \(underlying.code) \(underlying.userInfo.description, privacy: .public)")
+                        }
+                    }
+                    if let errorLog = itm.errorLog() {
+                        for ev in errorLog.events {
+                            carPlaybackLog.error("DRIVEPLAY playback failure errorLog: URI=\(ev.uri ?? "nil", privacy: .public) status=\(ev.errorStatusCode) comment=\(ev.errorComment ?? "", privacy: .public) domain=\(ev.errorDomain, privacy: .public)")
+                        }
+                    }
                 }
             }
         }
@@ -1066,10 +1140,58 @@ public final class PlaybackManager: ObservableObject {
         if nowPlayingArtworkChannelID == channel.id, let image = nowPlayingArtwork {
             return image
         }
-        let image = generateChannelArtwork(for: channel)
+        // Screen-share channels get the distinctive green monitor artwork that
+        // matches the reference design (green screen icon, dark background).
+        let image = channel.name == "iPhone screen"
+            ? generateScreenShareArtwork()
+            : generateChannelArtwork(for: channel)
         nowPlayingArtworkChannelID = channel.id
         nowPlayingArtwork = image
         return image
+    }
+
+    /// Green monitor artwork for the "iPhone screen" Now Playing card — matches
+    /// the reference design: dark card, solid green monitor icon, "DRIVEPLAY"
+    /// sub-label.
+    private func generateScreenShareArtwork() -> UIImage? {
+        let size = CGSize(width: 512, height: 512)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            // Dark card background
+            UIColor(red: 0.09, green: 0.095, blue: 0.11, alpha: 1.0).setFill()
+            ctx.fill(rect)
+            // Green monitor icon — centred, ~200×160 pt
+            let green = UIColor(red: 0.0, green: 0.816, blue: 0.4, alpha: 1.0)
+            let cfg = UIImage.SymbolConfiguration(pointSize: 180, weight: .regular)
+            if let icon = UIImage(systemName: "desktopcomputer", withConfiguration: cfg)?
+                .withTintColor(green, renderingMode: .alwaysOriginal) {
+                let iw = icon.size.width, ih = icon.size.height
+                let ix = (size.width - iw) / 2
+                let iy = (size.height - ih) / 2 - 28
+                icon.draw(in: CGRect(x: ix, y: iy, width: iw, height: ih))
+            }
+            // "DRIVEPLAY" label
+            let label = "DRIVEPLAY" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 42, weight: .bold),
+                .foregroundColor: green
+            ]
+            let lsize = label.size(withAttributes: attrs)
+            label.draw(at: CGPoint(x: (size.width - lsize.width) / 2,
+                                   y: size.height / 2 + 68),
+                       withAttributes: attrs)
+            // "AUTOMOTIVE CINEMA" sub-label
+            let sub = "AUTOMOTIVE CINEMA" as NSString
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .medium),
+                .foregroundColor: UIColor(white: 0.55, alpha: 1.0)
+            ]
+            let ssize = sub.size(withAttributes: subAttrs)
+            sub.draw(at: CGPoint(x: (size.width - ssize.width) / 2,
+                                 y: size.height / 2 + 122),
+                     withAttributes: subAttrs)
+        }
     }
 
     private func generateChannelArtwork(for channel: Channel) -> UIImage? {

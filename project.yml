@@ -45,9 +45,9 @@ targets:
         # every tab, every sheet and every window.
         UIUserInterfaceStyle: Dark
         NSAppTransportSecurity:
-          # Plain HTTP is only allowed on the local network (NSAllowsLocalNetworking);
-          # the in-app browser tab may load any site it is asked to.
+          # Plain HTTP is allowed on local networks and for public HTTP IPTV media streams.
           NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoadsForMedia: true
           NSAllowsArbitraryLoadsInWebContent: true
         NSBonjourServices:
           - "_lyntracast._tcp"
@@ -74,10 +74,6 @@ targets:
             CPTemplateApplicationSceneSessionRoleApplication:
               - UISceneConfigurationName: "CarPlay Configuration"
                 UISceneDelegateClassName: "CarTV.CarPlaySceneDelegate"
-            UIWindowSceneSessionRoleCarPlay:
-              - UISceneConfigurationName: "CarPlay Window Configuration"
-                UISceneClassName: "UIWindowScene"
-                UISceneDelegateClassName: "CarTV.CarPlayWindowSceneDelegate"
             UIWindowSceneSessionRoleExternalDisplayNonInteractive:
               - UISceneConfigurationName: "External Display Non-Interactive"
                 UISceneDelegateClassName: "CarTV.ExternalDisplaySceneDelegate"
@@ -104,7 +100,6 @@ targets:
       - framework: MediaPlayer.framework
       - framework: Speech.framework
       - framework: Network.framework
-      - framework: WebKit.framework
       - framework: StoreKit.framework
       - framework: PhotosUI.framework
       - framework: UniformTypeIdentifiers.framework

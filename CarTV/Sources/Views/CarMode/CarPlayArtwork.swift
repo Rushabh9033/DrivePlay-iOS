@@ -200,27 +200,6 @@ final class CarPlayArtwork {
         }
     }
 
-    /// The tile for a site of the browser catalogue.
-    ///
-    /// The tile is **drawn**, not fetched — but the browser draws a row of
-    /// them on every keystroke, at the car's scale, so it is cached like the
-    /// channel tiles are.
-    func siteTile(for site: BookmarkItem, size: CGSize) -> UIImage {
-        let key = "site|\(site.urlString)|\(Int(size.width))x\(Int(size.height))|\(Self.displayScale)" as NSString
-        if let cached = tiles.object(forKey: key) { return cached }
-
-        let background = UIColor(site.iconBgColor)
-        let image: UIImage
-        if let symbol = site.systemImage,
-           let symbolImage = UIImage(systemName: symbol)?.withTintColor(UIColor(site.labelColor), renderingMode: .alwaysOriginal) {
-            image = Self.draw(symbol: symbolImage, background: background, size: size)
-        } else {
-            image = Self.draw(text: site.labelText ?? site.name, color: UIColor(site.labelColor), background: background, size: size)
-        }
-        tiles.setObject(image, forKey: key, cost: Self.cost(of: image))
-        return image
-    }
-
     /// The channel's own logo, when it has been fetched already.
     private func logo(for channel: Channel) -> UIImage? {
         cache.object(forKey: Self.key(for: channel) as NSString)
@@ -268,14 +247,6 @@ final class CarPlayArtwork {
     static func logoRect(logoSize: CGSize, in rect: CGRect) -> CGRect {
         let inset = rect.insetBy(dx: rect.width * 0.1, dy: rect.height * 0.1)
         return AVMakeRect(aspectRatio: logoSize, insideRect: inset)
-    }
-
-    /// A card with a symbol on it — the browser catalogue's own icons.
-    static func draw(symbol: UIImage, background: UIColor, size: CGSize) -> UIImage {
-        let canvas = canvas(for: size)
-        return draw(background: background, canvas: canvas) { rect in
-            symbol.draw(in: logoRect(logoSize: symbol.size, in: rect))
-        }
     }
 
     /// A card with a letter on it.

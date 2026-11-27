@@ -1,18 +1,15 @@
 import UIKit
 import AVKit
-import WebKit
 import Combine
-import ReplayKit
 
 // MARK: - In-Car Automotive Root Controller
-public final class InCarAutomotiveController: UIViewController, WKNavigationDelegate, UITextFieldDelegate, CarPlayFloatingKeyboardDelegate {
+public final class InCarAutomotiveController: UIViewController, UITextFieldDelegate {
     
     // MARK: - Enums
     public enum ActiveTab: Int {
         case home = 0
         case favorites = 1
         case cast = 2
-        case browser = 3
     }
 
     /// What the shelves currently show. Building a shelf is expensive, so it is
@@ -67,7 +64,6 @@ public final class InCarAutomotiveController: UIViewController, WKNavigationDele
     let homeContainer = UIView()
     let favoritesContainer = UIView()
     let castContainer = UIView()
-    public let browserContainer = UIView()
     
     // Home Shelves (Horizontal Sections)
     let homeScrollView = UIScrollView()
@@ -82,7 +78,6 @@ public final class InCarAutomotiveController: UIViewController, WKNavigationDele
     var favEmptyView = UIView()
     
     // Callbacks
-    public var onCloseBrowser: (() -> Void)?
     public var onSelectCategoryGrid: ((String, [Channel]) -> Void)?
     
     // Fullscreen Live Video Player Layer & Overlay
@@ -96,41 +91,16 @@ public final class InCarAutomotiveController: UIViewController, WKNavigationDele
     let videoLiveBadge = UILabel()
     let videoCloseButton = UIButton(type: .system)
     
-    // Browser Components (Exact White Native Browser matching media_1793439175506_5de663a5.png)
-    var webView: WKWebView?
-    let browserToolbar = UIView()
-    let browserCloseBtn = UIButton(type: .custom)
-    let browserBackBtn = UIButton(type: .custom)
-    let browserSidebarBtn = UIButton(type: .custom)
-    let browserHomeBtn = UIButton(type: .custom)
-    let browserUrlContainer = UIView()
-    let browserUrlLabel = UILabel()
-    public let browserUrlTextField = UITextField()
-    let browserReloadBtn = UIButton(type: .custom)
-    let browserTabsBtn = UIButton(type: .custom)
-    let browserMoreBtn = UIButton(type: .custom)
-    let browserCastBtn = UIButton(type: .custom)
-    let browserFullscreenBtn = UIButton(type: .custom)
-    let browserAABtn = UIButton(type: .custom)
-    let browserHomeScrollView = UIScrollView()
-    let browserAppsStack = UIStackView()
-    let browserScrollUpBtn = UIButton(type: .custom)
-    let browserScrollDownBtn = UIButton(type: .custom)
-    let browserProgressView = UIProgressView(progressViewStyle: .bar)
-    let browserKeyboardToggleBtn = UIButton(type: .custom)
-    
-    // In-App Floating Keyboard for Car Display (Apple Maps style)
-    public let floatingKeyboard = CarPlayFloatingKeyboardView()
-    public var isFloatingKeyboardVisible = false
-    
     // Screen Mirroring Overlay
     let mirrorContainer = UIView()
     let mirrorIconView = UIImageView()
     let mirrorTitleLabel = UILabel()
     let mirrorSubtitleLabel = UILabel()
     let mirrorCloseBtn = UIButton(type: .system)
-    // Live screen capture layer for mirroring
-    let mirrorSampleLayer = AVSampleBufferDisplayLayer()
+    /// Full-screen image view fed by the CADisplayLink capture loop.
+    let mirrorLiveView = UIImageView()
+    /// CADisplayLink that drives the drawHierarchy capture loop (~30 fps).
+    var mirrorDisplayLink: CADisplayLink?
     /// Whether a screen capture is running. Internal so the scene teardown path
     /// and the tests can see it.
     var isMirroringActive = false
@@ -143,10 +113,6 @@ public final class InCarAutomotiveController: UIViewController, WKNavigationDele
     let searchCancelBtn = UIButton(type: .system)
     let searchResultsScrollView = UIScrollView()
     let searchResultsStack = UIStackView()
-
-    /// True while the browser has reloaded the page once after its web process
-    /// died — a second death is the page's own fault and is not reloaded again.
-    var hasReloadedAfterCrash = false
     
     // MARK: - Lifecycle
     
@@ -160,7 +126,6 @@ public final class InCarAutomotiveController: UIViewController, WKNavigationDele
         setupHomeView()
         setupFavoritesView()
         setupCastView()
-        setupBrowserView()
         setupVideoContainer()
         setupMirrorContainer()
         setupSearchOverlay()
@@ -220,172 +185,17 @@ public final class InCarAutomotiveController: UIViewController, WKNavigationDele
         homeScrollUpBtn.frame = CGRect(x: safeTrailingX, y: homeUpY, width: 32, height: 32)
         homeScrollDownBtn.frame = CGRect(x: safeTrailingX, y: homeDownY, width: 32, height: 32)
         
-        // 3. Browser layout (covers entire screen)
-        browserContainer.frame = b
-        let barH: CGFloat = browserToolbar.isHidden ? 0 : 44
-        browserToolbar.frame = CGRect(x: 0, y: 0, width: b.width, height: barH)
-        browserProgressView.frame = CGRect(x: 0, y: barH - 2, width: b.width, height: 2)
-        browserHomeScrollView.frame = CGRect(x: 0, y: barH, width: b.width, height: b.height - barH)
-        webView?.frame = CGRect(x: 0, y: barH, width: b.width, height: b.height - barH)
-        
-        // Browser floating chevrons
-        let bUpY: CGFloat = barH + 18
-        let bDownY: CGFloat = b.height - 54
-        browserScrollUpBtn.frame = CGRect(x: safeTrailingX, y: bUpY, width: 32, height: 32)
-        browserScrollDownBtn.frame = CGRect(x: safeTrailingX, y: bDownY, width: 32, height: 32)
-        
-        // 4. Fullscreen Video Container, playerVC & AVPlayerLayer
+        // 3. Fullscreen Video Container, playerVC & AVPlayerLayer
         videoContainer.frame = b
         playerVC.view.frame = videoContainer.bounds
         playerLayer?.frame = videoContainer.bounds
         
         mirrorContainer.frame = b
-        mirrorSampleLayer.frame = mirrorContainer.bounds
+        mirrorLiveView.frame = mirrorContainer.bounds
         searchOverlay.frame = b
-        
-        // 5. In-App Floating Keyboard Layout (Apple Maps in-car style)
-        let kbW: CGFloat = min(b.width - safeLeft - safeRight - 16, 680)
-        let kbH: CGFloat = min(215, max(160, b.height * 0.58))
-        let kbX: CGFloat = safeLeft + ((b.width - safeLeft - safeRight) - kbW) / 2
-        let kbY: CGFloat = isFloatingKeyboardVisible ? (b.height - kbH) : b.height
-        floatingKeyboard.frame = CGRect(x: kbX, y: kbY, width: kbW, height: kbH)
-        if isFloatingKeyboardVisible {
-            browserContainer.bringSubviewToFront(floatingKeyboard)
-            view.bringSubviewToFront(floatingKeyboard)
-        }
         
         if let win = view.window {
             win.bringSubviewToFront(view)
         }
-    }
-    
-    // MARK: - In-App Floating Keyboard Controls
-    
-    public func showFloatingKeyboard() {
-        isFloatingKeyboardVisible = true
-        floatingKeyboard.isHidden = false
-        floatingKeyboard.layer.zPosition = 1000
-        browserContainer.bringSubviewToFront(floatingKeyboard)
-        view.bringSubviewToFront(floatingKeyboard)
-        
-        var b = self.view.bounds
-        if (b.width <= 0 || b.height <= 0), let win = view.window ?? view.superview?.window {
-            b = win.bounds
-        }
-        if b.width <= 0 || b.height <= 0 {
-            b = CGRect(x: 0, y: 0, width: 800, height: 480)
-        }
-        
-        let safeLeft = max(self.view.safeAreaInsets.left, 0)
-        let safeRight = max(self.view.safeAreaInsets.right, 0)
-        let kbW: CGFloat = min(b.width - safeLeft - safeRight - 16, 680)
-        let kbH: CGFloat = min(215, max(160, b.height * 0.58))
-        let kbX: CGFloat = safeLeft + ((b.width - safeLeft - safeRight) - kbW) / 2
-        
-        if self.floatingKeyboard.frame.origin.y >= b.height || self.floatingKeyboard.frame.width <= 0 {
-            self.floatingKeyboard.frame = CGRect(x: kbX, y: b.height, width: kbW, height: kbH)
-        }
-        
-        UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseOut]) {
-            self.floatingKeyboard.frame = CGRect(x: kbX, y: b.height - kbH, width: kbW, height: kbH)
-            self.floatingKeyboard.alpha = 1.0
-        }
-    }
-
-    public func hideFloatingKeyboard() {
-        guard isFloatingKeyboardVisible else { return }
-        isFloatingKeyboardVisible = false
-        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseIn], animations: {
-            let b = self.view.bounds
-            self.floatingKeyboard.frame.origin.y = b.height
-            self.floatingKeyboard.alpha = 0.0
-        }, completion: { _ in
-            self.floatingKeyboard.isHidden = true
-        })
-    }
-
-    public func toggleFloatingKeyboard() {
-        if isFloatingKeyboardVisible {
-            hideFloatingKeyboard()
-        } else {
-            showFloatingKeyboard()
-        }
-    }
-    
-    // MARK: - CarPlayFloatingKeyboardDelegate
-    
-    public func floatingKeyboard(_ keyboard: CarPlayFloatingKeyboardView, didEnterText text: String) {
-        let current = browserUrlTextField.text ?? ""
-        let updated = current + text
-        browserUrlTextField.text = updated
-        browserUrlLabel.text = updated
-    }
-    
-    public func floatingKeyboardDidTapDelete(_ keyboard: CarPlayFloatingKeyboardView) {
-        var current = browserUrlTextField.text ?? ""
-        if !current.isEmpty {
-            current.removeLast()
-            browserUrlTextField.text = current
-            browserUrlLabel.text = current.isEmpty ? "Enter a URL or search" : current
-        }
-    }
-    
-    public func floatingKeyboardDidTapClear(_ keyboard: CarPlayFloatingKeyboardView) {
-        browserUrlTextField.text = ""
-        browserUrlLabel.text = "Enter a URL or search"
-    }
-    
-    public func floatingKeyboardDidTapGo(_ keyboard: CarPlayFloatingKeyboardView) {
-        hideFloatingKeyboard()
-        submitCurrentBrowserUrl()
-    }
-    
-    public func floatingKeyboardDidTapDismiss(_ keyboard: CarPlayFloatingKeyboardView) {
-        hideFloatingKeyboard()
-    }
-    
-    public func floatingKeyboard(_ keyboard: CarPlayFloatingKeyboardView, didSelectQuickItem text: String) {
-        if text.contains(".") && !text.hasPrefix(".") {
-            let target = text.hasPrefix("http") ? text : "https://\(text)"
-            browserUrlTextField.text = text
-            browserUrlLabel.text = text
-            hideFloatingKeyboard()
-            if let u = URL(string: target) {
-                openBrowser(url: u)
-            }
-        } else {
-            let current = browserUrlTextField.text ?? ""
-            let updated: String
-            if text == "https://" && current.isEmpty {
-                updated = text
-            } else {
-                updated = current + text
-            }
-            browserUrlTextField.text = updated
-            browserUrlLabel.text = updated
-        }
-    }
-    
-    public func submitCurrentBrowserUrl() {
-        let query = browserUrlTextField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !query.isEmpty else { return }
-        
-        let targetURL: URL
-        if query.hasPrefix("http://") || query.hasPrefix("https://") {
-            targetURL = URL(string: query) ?? URL(string: "https://www.google.com/search?q=\(query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")")!
-        } else if query.contains(".") && !query.contains(" ") {
-            targetURL = URL(string: "https://\(query)") ?? URL(string: "https://www.google.com/search?q=\(query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")")!
-        } else {
-            let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-            targetURL = URL(string: "https://www.google.com/search?q=\(encoded)") ?? URL(string: "https://www.google.com")!
-        }
-        
-        openBrowser(url: targetURL)
-    }
-}
-
-extension InCarAutomotiveController: CarBrowserScreen {
-    public func open(address: URL) {
-        openBrowser(url: address)
     }
 }

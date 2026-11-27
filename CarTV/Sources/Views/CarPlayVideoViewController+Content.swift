@@ -10,7 +10,6 @@ extension InCarAutomotiveController {
         contentArea.addSubview(homeContainer)
         contentArea.addSubview(favoritesContainer)
         contentArea.addSubview(castContainer)
-        view.addSubview(browserContainer)
     }
     
     // MARK: - Home Tab (Shelves matching media_1793439755880_e1326db1.png)

@@ -151,6 +151,17 @@ final class ScreenShareTests: XCTestCase {
 
         player.play()
 
+        try await waitUntil("the player is ready", timeout: 15) {
+            item.status == .readyToPlay
+        }
+        XCTAssertEqual(item.status, .readyToPlay)
+
+        try await waitUntil("video track decoded presentationSize", timeout: 15) {
+            item.presentationSize.width > 0 && item.presentationSize.height > 0
+        }
+        XCTAssertEqual(item.presentationSize.width, 1280)
+        XCTAssertEqual(item.presentationSize.height, 720)
+
         try await waitUntil("the picture advanced", timeout: 30) {
             player.currentTime().seconds > 0.5
         }
@@ -483,6 +494,27 @@ final class ScreenShareTests: XCTestCase {
             try await Task.sleep(nanoseconds: 2_000_000)
         }
         XCTAssertGreaterThan(readings, 0, "the playlist was never readable while the fragments were written")
+    }
+
+    @MainActor
+    func test_stop_announcement_round_trip_and_production_capture_does_not_fake_demo() async throws {
+        let stopLine = ScreenRelayEndpoint.stopAnnouncement(token: "tok123")
+        XCTAssertEqual(ScreenRelayEndpoint.parseStop(stopLine), "tok123")
+        XCTAssertNil(ScreenRelayEndpoint.parse(stopLine))
+
+        // Explicitly disable demo fallback (the real physical iPhone policy)
+        let service = ScreenShareService(
+            relay: ScreenRelayListener(port: Self.relayPort),
+            capture: { _, onEnd in onEnd(nil) },
+            allowsDemoFallback: false
+        )
+        service.start(captureAvailable: true)
+
+        try await waitUntil("production capture without frames fails instead of faking demo", timeout: 10) {
+            if case .failed = service.state { return true }
+            return false
+        }
+        XCTAssertFalse(service.isDemo, "a physical iPhone must never silently switch to synthetic demo bars")
     }
 
     private func makePixelBuffer(width: Int, height: Int) throws -> CVPixelBuffer {

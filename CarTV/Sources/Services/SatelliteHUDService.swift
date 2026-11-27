@@ -78,6 +78,15 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
     /// When the heading was last shown — the clock the filter runs on.
     private var lastHeadingTime: Date?
 
+    /// The latest reliable target heading (0..<360) for smooth 60/120Hz display interpolation.
+    private var targetHeading: Double?
+
+    /// Whether this instance listens to CoreLocation hardware and drives the display link.
+    private var watchingSensors: Bool = true
+
+    /// Frame-paced interpolator so the compass rose glides at 60/120Hz between sensor ticks.
+    private var displayLink: CADisplayLink?
+
     @Published public var tripDistanceKm: Double = 0.0
     @Published public var tripDistanceMiles: Double = 0.0
     @Published public var tripDurationSeconds: Int = 0
@@ -103,6 +112,7 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
     /// A live compass changes the heading while a test runs, so a test needs
     /// an instance that answers only what it is told.
     init(watchingSensors: Bool) {
+        self.watchingSensors = watchingSensors
         super.init()
         guard watchingSensors else { return }
         setUp()
@@ -112,8 +122,10 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         locationManager.distanceFilter = kCLDistanceFilterNone
-        locationManager.headingFilter = 1.0
+        locationManager.pausesLocationUpdatesAutomatically = false
+        locationManager.headingFilter = kCLHeadingFilterNone
         locationManager.activityType = .automotiveNavigation
+        updateHeadingOrientation()
 
         // Auto-start immediately so real-time data is available everywhere without manual refresh
         start()
@@ -123,7 +135,34 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.start()
+            Task { @MainActor [weak self] in
+                self?.start()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: UIDevice.orientationDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateHeadingOrientation()
+            }
+        }
+    }
+
+    private func updateHeadingOrientation() {
+        switch UIDevice.current.orientation {
+        case .portrait:
+            locationManager.headingOrientation = .portrait
+        case .portraitUpsideDown:
+            locationManager.headingOrientation = .portraitUpsideDown
+        case .landscapeLeft:
+            locationManager.headingOrientation = .landscapeLeft
+        case .landscapeRight:
+            locationManager.headingOrientation = .landscapeRight
+        default:
+            break
         }
     }
 
@@ -139,6 +178,7 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
     public func stop() {
         locationManager.stopUpdatingLocation()
         locationManager.stopUpdatingHeading()
+        stopDisplayLink()
         tripTimer?.invalidate()
         tripTimer = nil
         isTripActive = false
@@ -217,55 +257,74 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
 
     nonisolated public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let location = locations.last else { return }
-
-        Task { @MainActor in
-            self.isSatelliteConnected = true
-            self.satelliteStatusText = "🛰️ Satellite GPS Active (Offline)"
-
-            // Raw speed in m/s
-            let speedMPS = location.speed
-            if speedMPS >= 0 {
-                let kmh = speedMPS * 3.6
-                let mph = speedMPS * 2.23694
-                self.currentSpeedKmh = kmh
-                self.currentSpeedMph = mph
-                if kmh > self.maxSpeedKmh { self.maxSpeedKmh = kmh }
-                if mph > self.maxSpeedMph { self.maxSpeedMph = mph }
-            } else {
-                self.currentSpeedKmh = 0.0
-                self.currentSpeedMph = 0.0
-            }
-
-            // Altitude
-            let altM = location.altitude
-            self.altitudeMeters = altM
-            self.altitudeFeet = altM * 3.28084
-
-            // Course / Heading from GPS vector
-            //
-            // The course is only the **fallback**: the compass says which way
-            // the car faces, the course says which way it travels — and the
-            // course of a car that is not moving is the GPS's noise, not a
-            // direction.
-            self.receiveCourse(location.course, speedMPS: location.speed)
-
-            // Cumulative trip distance
-            if let prev = self.lastLocation {
-                let delta = location.distance(from: prev) // in meters
-                if delta > 0 && delta < 5000 { // Ignore unrealistic jumps
-                    self.tripDistanceKm += (delta / 1000.0)
-                    self.tripDistanceMiles += (delta / 1609.34)
-                }
-            }
-            self.lastLocation = location
+        let applyUpdate = { @MainActor in
+            self.handleLocationUpdate(location)
         }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.handleLocationUpdate(location)
+            }
+        } else {
+            Task { @MainActor in
+                await applyUpdate()
+            }
+        }
+    }
+
+    private func handleLocationUpdate(_ location: CLLocation) {
+        self.isSatelliteConnected = true
+        self.satelliteStatusText = "🛰️ Satellite GPS Active (Offline)"
+
+        // Raw speed in m/s
+        let speedMPS = location.speed
+        if speedMPS >= 0 {
+            let kmh = speedMPS * 3.6
+            let mph = speedMPS * 2.23694
+            self.currentSpeedKmh = kmh
+            self.currentSpeedMph = mph
+            if kmh > self.maxSpeedKmh { self.maxSpeedKmh = kmh }
+            if mph > self.maxSpeedMph { self.maxSpeedMph = mph }
+        } else {
+            self.currentSpeedKmh = 0.0
+            self.currentSpeedMph = 0.0
+        }
+
+        // Altitude
+        let altM = location.altitude
+        self.altitudeMeters = altM
+        self.altitudeFeet = altM * 3.28084
+
+        // Course / Heading from GPS vector
+        //
+        // The course is only the **fallback**: the compass says which way
+        // the car faces, the course says which way it travels — and the
+        // course of a car that is not moving is the GPS's noise, not a
+        // direction.
+        self.receiveCourse(location.course, speedMPS: location.speed)
+
+        // Cumulative trip distance
+        if let prev = self.lastLocation {
+            let delta = location.distance(from: prev) // in meters
+            if delta > 0 && delta < 5000 { // Ignore unrealistic jumps
+                self.tripDistanceKm += (delta / 1000.0)
+                self.tripDistanceMiles += (delta / 1609.34)
+            }
+        }
+        self.lastLocation = location
     }
 
     nonisolated public func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         if newHeading.headingAccuracy >= 0 {
             let deg = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
-            Task { @MainActor in
-                self.receiveCompassHeading(deg, accuracy: newHeading.headingAccuracy)
+            let accuracy = newHeading.headingAccuracy
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self.receiveCompassHeading(deg, accuracy: accuracy)
+                }
+            } else {
+                Task { @MainActor in
+                    self.receiveCompassHeading(deg, accuracy: accuracy)
+                }
             }
         } else {
             // The compass does not know yet — this has to be visible, because
@@ -363,22 +422,19 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
 
     /// How far off the compass is allowed to be and still steer the needle.
     ///
-    /// CoreLocation reports the **error** of a heading in degrees. A phone
-    /// that is lying flat has no usable horizontal field to read a heading
-    /// from, and its error grows into the tens of degrees — a needle that
-    /// follows such a reading points the wrong way, which is worse than the
-    /// course. Twenty degrees is the point where a heading is still a
-    /// direction and no longer a guess.
-    private static let maximumHeadingAccuracy = 20.0
+    /// CoreLocation reports the **error** of a heading in degrees. On a real
+    /// phone indoors or in a car mount, accuracy is routinely ±20°–40° while
+    /// still tracking turns cleanly; only readings worse than ±50° (or `< 0`)
+    /// are treated as unreliable so the GPS course takes over.
+    private static let maximumHeadingAccuracy = 50.0
 
     /// How much of the gap a new heading closes — per **second**, not per
     /// reading.
     ///
-    /// The magnetometer reports several times a second and the GPS once a
-    /// second; a filter that closes a third of the gap per *reading* smooths
-    /// one of them and not the other. A time constant is the same filter
-    /// whatever feeds it.
-    private static let smoothingTimeConstant: TimeInterval = 0.6
+    /// Kept crisp (0.10s) so real-time turns feel immediate while still filtering
+    /// raw magnetometer micro-jitter. Combined with 60/120Hz `CADisplayLink`
+    /// interpolation, the rose glides smoothly without SwiftUI animation lag.
+    private static let smoothingTimeConstant: TimeInterval = 0.10
 
     /// Sets the heading the compass shows.
     ///
@@ -389,15 +445,14 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
         let target = Self.normalised(degrees)
         guard target.isFinite else { return }
 
-        // How much of the gap this reading closes: the time that has passed
-        // since the last one, against the filter's time constant.
-        //
         // The clock only ever moves **forward**. A reading that arrives late
         // — a buffered one whose own stamp is older than the last reading
-        // applied — must not drag the clock back, or the next reading would
-        // close a gap that never happened.
+        // applied — must not move the needle or drag the clock back.
+        if let last = lastHeadingTime, time < last { return }
+
         let elapsed = lastHeadingTime.map { max(0, time.timeIntervalSince($0)) } ?? 0
-        lastHeadingTime = max(lastHeadingTime ?? time, time)
+        lastHeadingTime = time
+        targetHeading = target
 
         // The first heading is taken as it is — there is nothing to smooth it
         // from. After that the display closes the gap in proportion to the
@@ -411,9 +466,57 @@ public final class SatelliteHUDService: NSObject, ObservableObject, CLLocationMa
             hasSmoothedHeading = true
         }
 
+        publishHeading()
+
+        if watchingSensors {
+            let remaining = abs(Self.shortestDelta(from: Self.normalised(smoothedHeading), to: target))
+            if remaining >= 0.05 {
+                startDisplayLink()
+            }
+        }
+    }
+
+    private func publishHeading() {
         headingDegrees = Self.normalised(smoothedHeading)
         compassRoseRotationDegrees = -smoothedHeading
         compassDirection = Self.cardinalDirection(from: headingDegrees)
+    }
+
+    private func startDisplayLink() {
+        if displayLink == nil {
+            let link = CADisplayLink(target: self, selector: #selector(stepDisplayLink))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            displayLink?.isPaused = false
+        }
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func stepDisplayLink() {
+        guard let target = targetHeading, hasSmoothedHeading else {
+            displayLink?.isPaused = true
+            return
+        }
+        let now = Date()
+        let elapsed = lastHeadingTime.map { max(0, now.timeIntervalSince($0)) } ?? (1.0 / 60.0)
+        lastHeadingTime = now
+
+        let delta = Self.shortestDelta(from: Self.normalised(smoothedHeading), to: target)
+        if abs(delta) < 0.05 {
+            smoothedHeading += delta
+            publishHeading()
+            displayLink?.isPaused = true
+            return
+        }
+
+        let fraction = 1 - exp(-elapsed / Self.smoothingTimeConstant)
+        smoothedHeading += delta * min(1, max(0, fraction))
+        publishHeading()
     }
 
     /// An angle inside 0..<360.

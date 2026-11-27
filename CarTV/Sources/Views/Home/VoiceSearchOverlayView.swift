@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct VoiceSearchOverlayView: View {
+    public let autoStart: Bool
     public let onDismiss: () -> Void
     /// Called with every partial transcript, so the caller can match a channel live.
     public var onResult: (String) -> Void = { _ in }
@@ -9,7 +10,8 @@ public struct VoiceSearchOverlayView: View {
     /// The task that asks for the permissions and starts the microphone.
     @State private var startTask: Task<Void, Never>?
 
-    public init(onDismiss: @escaping () -> Void, onResult: @escaping (String) -> Void = { _ in }) {
+    public init(autoStart: Bool = true, onDismiss: @escaping () -> Void, onResult: @escaping (String) -> Void = { _ in }) {
+        self.autoStart = autoStart
         self.onDismiss = onDismiss
         self.onResult = onResult
     }
@@ -64,7 +66,9 @@ public struct VoiceSearchOverlayView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 24)
         }
-        .onAppear { start() }
+        .onAppear {
+            if autoStart { start() }
+        }
         .onDisappear {
             // The permission prompt can outlive the overlay: without this the
             // microphone opens *after* the user closed it, and the app sits

@@ -228,6 +228,7 @@ public struct SourceDetailView: View {
                                 Spacer()
                                 Button("Clear") {
                                     historyStore.clearHistory(for: currentSource.id)
+                                    playlistHistory = []
                                 }
                                 .font(.caption)
                                 .foregroundColor(.secondary)

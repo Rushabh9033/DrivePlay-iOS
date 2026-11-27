@@ -2,6 +2,7 @@ import Foundation
 import CarPlay
 import UIKit
 import Combine
+import ReplayKit
 
 /// Drives the CarPlay scene.
 ///
@@ -10,7 +11,7 @@ import Combine
 /// screen. The whole car UI is therefore built from `CPListTemplate`s, and playback is
 /// driven through `PlaybackManager` plus the system now-playing template.
 ///
-/// The car's screen is a tab bar with four tabs — Home, Favorites, Cast and Browser.
+/// The car's screen is a tab bar with three tabs — Home, Favorites, and Cast.
 /// The templates live in `CarPlayTemplates`; this delegate owns them, keeps them in
 /// step with the app's state and carries out what a row asks for.
 ///
@@ -20,20 +21,22 @@ public final class CarPlaySceneDelegate: UIResponder,
     CPTemplateApplicationSceneDelegate,
     CPTabBarTemplateDelegate,
     CPSearchTemplateDelegate,
+    CPSessionConfigurationDelegate,
     CarPlayTabActions {
 
     public static private(set) var shared: CarPlaySceneDelegate?
     private var interfaceController: CPInterfaceController?
     public var carWindow: CPWindow?
+    private var sessionConfiguration: CPSessionConfiguration?
     private var cancellables = Set<AnyCancellable>()
 
     private var tabBarTemplate: CPTabBarTemplate?
     private var homeTemplate: CPListTemplate?
     private var favoritesTemplate: CPListTemplate?
     private var castTemplate: CPListTemplate?
-    private var browserTemplate: CPListTemplate?
+    private var mirrorTemplate: CPListTemplate?
     private var searchTemplate: CPSearchTemplate?
-    private var browserSearchDelegate: CarPlayBrowserSearchDelegate?
+    private var lastObservedShareState: ScreenShareState = .idle
 
     // MARK: - Scene connection
 
@@ -42,6 +45,7 @@ public final class CarPlaySceneDelegate: UIResponder,
         didConnect interfaceController: CPInterfaceController,
         to window: CPWindow
     ) {
+        carPlaybackLog.info("DRIVEPLAY CarPlay templateApplicationScene didConnect (with window)")
         connect(interfaceController: interfaceController, window: window)
     }
 
@@ -50,6 +54,7 @@ public final class CarPlaySceneDelegate: UIResponder,
         didConnect interfaceController: CPInterfaceController
     ) {
         let win = templateApplicationScene.carWindow
+        carPlaybackLog.info("DRIVEPLAY CarPlay templateApplicationScene didConnect (no window)")
         connect(interfaceController: interfaceController, window: win)
     }
 
@@ -58,6 +63,7 @@ public final class CarPlaySceneDelegate: UIResponder,
         didDisconnectInterfaceController interfaceController: CPInterfaceController,
         from window: CPWindow
     ) {
+        carPlaybackLog.info("DRIVEPLAY CarPlay templateApplicationScene didDisconnect (from window)")
         disconnect()
     }
 
@@ -65,19 +71,44 @@ public final class CarPlaySceneDelegate: UIResponder,
         _ templateApplicationScene: CPTemplateApplicationScene,
         didDisconnectInterfaceController interfaceController: CPInterfaceController
     ) {
+        carPlaybackLog.info("DRIVEPLAY CarPlay templateApplicationScene didDisconnect")
         disconnect()
     }
 
     private func connect(interfaceController: CPInterfaceController, window: CPWindow?) {
+        carPlaybackLog.info("DRIVEPLAY CarPlay scene connected successfully")
         NSLog("DRIVEPLAY CarPlay scene connected")
         Self.shared = self
         self.interfaceController = interfaceController
         self.carWindow = window
         window?.overrideUserInterfaceStyle = .dark
 
+        // NOTE: CPWindow.rootViewController is ONLY available to navigation apps
+        // (com.apple.developer.carplay-maps). With carplay-audio / carplay-video
+        // the system calls the no-window didConnect variant; assigning
+        // rootViewController here has no effect on a real device.
+        // The correct pixel-rendering path for our entitlement is either:
+        //   (a) CPNowPlayingTemplate + CPPlaybackConfiguration(.video) — HLS path
+        //   (b) UIWindowSceneSessionRoleExternalDisplay → ExternalDisplaySceneDelegate
+        // Both are preserved below; the HLS path remains the default.
+
         // The artwork has to be drawn for the **car's** screen — its scale is
         // not the phone's.
         CarPlayArtwork.displayScale = interfaceController.carTraitCollection.displayScale
+
+        // Log CPSessionConfiguration.supportsVideoPlayback at CarPlay connect.
+        let sessionConfig = CPSessionConfiguration(delegate: self)
+        self.sessionConfiguration = sessionConfig
+        if #available(iOS 26.4, *) {
+            let videoSupported = sessionConfig.supportsVideoPlayback
+            carPlaybackLog.info("DRIVEPLAY [CarPlay connect] CPSessionConfiguration.supportsVideoPlayback = \(videoSupported) (entitled=\(Self.isEntitledToVideo))")
+            NSLog("DRIVEPLAY [CarPlay connect] CPSessionConfiguration.supportsVideoPlayback = %@ (entitled=%@)",
+                  videoSupported ? "true" : "false",
+                  Self.isEntitledToVideo ? "true" : "false")
+        } else {
+            carPlaybackLog.info("DRIVEPLAY [CarPlay connect] CPSessionConfiguration.supportsVideoPlayback = unavailable (iOS < 26.4)")
+            NSLog("DRIVEPLAY [CarPlay connect] CPSessionConfiguration.supportsVideoPlayback = unavailable (iOS < 26.4)")
+        }
 
         let store = PlaylistStore.shared
         let built = Date()
@@ -94,12 +125,10 @@ public final class CarPlaySceneDelegate: UIResponder,
                                      sections: CarPlayTemplates.castSections(state: currentCastState(),
                                                                            owner: self,
                                                                            prefersVideo: Self.isEntitledToVideo))
-        let browser = Self.makeTemplate(tab: .browser,
-                                        sections: CarPlayTemplates.browserSections(owner: self))
-        // The Browser tab is a **list**: the way into the address bar, the page
-        // the phone shows now and the app's own sites. The address bar itself
-        // is a search template, and the tab bar rejects one — so it is pushed
-        // onto the stack instead.
+        let mirror = Self.makeTemplate(tab: .mirror,
+                                       sections: CarPlayTemplates.mirrorSections(state: currentCastState(),
+                                                                                 owner: self,
+                                                                                 prefersVideo: Self.isEntitledToVideo))
         NSLog("DRIVEPLAY car screen: scale %.2f, card %.0fx%.0f, row %.0fx%.0f, " +
               "car allows %d items in %d sections; built in %.0f ms",
               CarPlayArtwork.displayScale,
@@ -121,12 +150,15 @@ public final class CarPlaySceneDelegate: UIResponder,
         favorites.emptyViewTitleVariants = ["No favorites yet"]
         favorites.emptyViewSubtitleVariants = ["Add a favorite on the phone — it appears here at once"]
 
+        mirror.emptyViewTitleVariants = ["Screen Mirroring Ready"]
+        mirror.emptyViewSubtitleVariants = ["Start Broadcast from DrivePlay on iPhone"]
+
         self.homeTemplate = home
         self.favoritesTemplate = favorites
         self.castTemplate = cast
-        self.browserTemplate = browser
+        self.mirrorTemplate = mirror
 
-        let bar = Self.makeTabBar([home, favorites, cast, browser])
+        let bar = Self.makeTabBar([home, favorites, cast, mirror])
         bar.delegate = self
         tabBarTemplate = bar
 
@@ -156,6 +188,7 @@ public final class CarPlaySceneDelegate: UIResponder,
         NSLog("DRIVEPLAY CarPlay scene disconnected")
         if Self.shared === self { Self.shared = nil }
         cancellables.removeAll()
+        sessionConfiguration = nil
         // There is no car any more: the picture cannot go there, so the button
         // on the phone falls back to the system's list of displays — and a
         // picture that was on the car's display comes back to the phone.
@@ -169,8 +202,9 @@ public final class CarPlaySceneDelegate: UIResponder,
         homeTemplate = nil
         favoritesTemplate = nil
         castTemplate = nil
-        browserTemplate = nil
+        mirrorTemplate = nil
         searchTemplate = nil
+        lastObservedShareState = .idle
     }
 
     // MARK: - The tabs
@@ -215,18 +249,23 @@ public final class CarPlaySceneDelegate: UIResponder,
             .sink { [weak self] _ in self?.refreshCast() }
             .store(in: &cancellables)
 
-        // The share has a state of its own.
+        // The share has a state of its own: refresh Cast & Mirror templates and
+        // automatically redirect CarPlay to the dedicated Mirror screen when active.
         ScreenShareService.shared.$state
             .combineLatest(ScreenShareService.shared.$playlistURL)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refreshCast() }
-            .store(in: &cancellables)
-
-        // The car browser stream state
-        CarBrowserStream.shared.$isRunning
-            .combineLatest(CarBrowserStream.shared.$address)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refreshBrowserTab() }
+            .sink { [weak self] newState, _ in
+                guard let self else { return }
+                let previous = self.lastObservedShareState
+                self.lastObservedShareState = newState
+                self.refreshCast()
+                self.refreshMirror()
+                if Self.shouldRedirectToMirroring(from: previous, to: newState) {
+                    self.redirectToMirroringScreen()
+                } else if previous == .sharing && newState == .idle {
+                    self.returnToMirrorTabIfAtNowPlaying()
+                }
+            }
             .store(in: &cancellables)
     }
 
@@ -254,8 +293,61 @@ public final class CarPlaySceneDelegate: UIResponder,
                                                                   prefersVideo: Self.isEntitledToVideo))
     }
 
-    private func refreshBrowserTab() {
-        browserTemplate?.updateSections(CarPlayTemplates.browserSections(owner: self))
+    private func refreshMirror() {
+        mirrorTemplate?.updateSections(CarPlayTemplates.mirrorSections(state: currentCastState(),
+                                                                      owner: self,
+                                                                      prefersVideo: Self.isEntitledToVideo))
+    }
+
+    /// True when screen sharing just started and CarPlay should redirect
+    /// automatically onto the dedicated Mirroring screen.
+    static func shouldRedirectToMirroring(from previous: ScreenShareState, to current: ScreenShareState) -> Bool {
+        previous != .sharing && current == .sharing
+    }
+
+    /// Automatically switches CarPlay onto the dedicated Mirror tab and pushes
+    /// the CarPlay video/Now Playing surface as soon as mirroring begins.
+    func redirectToMirroringScreen() {
+        if let mirrorTemplate, let tabBarTemplate {
+            if #available(iOS 17.0, *) {
+                tabBarTemplate.select(mirrorTemplate)
+            }
+        }
+        Self.prepareNowPlaying()
+        guard let controller = interfaceController else { return }
+
+        let pushNowPlaying: () -> Void = { [weak controller] in
+            guard let controller else { return }
+            let alreadyShowingNowPlaying = controller.templates.contains { $0 === CPNowPlayingTemplate.shared }
+            guard !alreadyShowingNowPlaying else { return }
+            controller.pushTemplate(CPNowPlayingTemplate.shared, animated: true) { success, error in
+                if !success {
+                    NSLog("DRIVEPLAY auto-push Mirror NowPlaying failed: %@", String(describing: error))
+                }
+            }
+        }
+
+        if controller.templates.count > 1 {
+            controller.popToRootTemplate(animated: false) { _, error in
+                if let error {
+                    NSLog("DRIVEPLAY popToRoot for mirror redirect failed: %@", error.localizedDescription)
+                }
+                pushNowPlaying()
+            }
+        } else {
+            pushNowPlaying()
+        }
+    }
+
+    private func returnToMirrorTabIfAtNowPlaying() {
+        guard let controller = interfaceController else { return }
+        if controller.topTemplate === CPNowPlayingTemplate.shared, controller.templates.count > 1 {
+            controller.popToRootTemplate(animated: true) { _, error in
+                if let error {
+                    NSLog("DRIVEPLAY pop from ended mirror failed: %@", error.localizedDescription)
+                }
+            }
+        }
     }
 
     /// The state the Cast tab shows — read from the app, not guessed.
@@ -279,213 +371,9 @@ public final class CarPlaySceneDelegate: UIResponder,
             refreshCatalogue()
         } else if selectedTemplate === castTemplate {
             refreshCast()
-        } else if selectedTemplate === browserTemplate {
-            refreshBrowserTab()
+        } else if selectedTemplate === mirrorTemplate {
+            refreshMirror()
         }
-    }
-
-    // MARK: - Browser Actions
-
-    public func openBrowser(url: URL? = nil) {
-        let currentAddress = CarBrowserStream.shared.address
-        let targetURL = url ?? URL(string: currentAddress) ?? URL(string: "https://example.com")!
-        NSLog("DRIVEPLAY CarPlay openBrowser requested: %@", CredentialRedactor.safeForLog(targetURL))
-
-        if CarBrowserConfiguration.useLiveRemoteStreamingBrowser {
-            CarBrowserStream.shared.open(address: targetURL.absoluteString)
-            refreshBrowserTab()
-            return
-        }
-
-        CarDisplaySession.shared.requestCarScreen()
-        CarDisplaySession.shared.open(address: targetURL.absoluteString)
-
-        guard let controller = interfaceController else {
-            NSLog("DRIVEPLAY CarPlay openBrowser: interfaceController is nil")
-            return
-        }
-
-        var items: [CPListTemplateItem] = []
-
-        // 1. Current URL status
-        let currentItem = CPListItem(
-            text: targetURL.host ?? targetURL.absoluteString,
-            detailText: "Active: \(targetURL.absoluteString)",
-            image: UIImage(systemName: "safari")
-        )
-        items.append(currentItem)
-
-        // 2. Type URL / Search with CarPlay Keyboard
-        let searchKeyboardItem = CPListItem(
-            text: "Type URL or Search...",
-            detailText: "Open CarPlay on-screen keyboard",
-            image: UIImage(systemName: "keyboard")
-        )
-        searchKeyboardItem.accessoryType = .disclosureIndicator
-        searchKeyboardItem.handler = { [weak self] _, completion in
-            self?.pushBrowserAddressBar()
-            completion()
-        }
-        items.append(searchKeyboardItem)
-
-        // 3. Quick Navigation Links
-        let googleItem = CPListItem(text: "Google", detailText: "https://www.google.com", image: UIImage(systemName: "magnifyingglass"))
-        googleItem.handler = { [weak self] _, completion in
-            self?.openBrowser(url: URL(string: "https://www.google.com"))
-            completion()
-        }
-        items.append(googleItem)
-
-        let ytItem = CPListItem(text: "YouTube", detailText: "https://www.youtube.com", image: UIImage(systemName: "play.rectangle.fill"))
-        ytItem.handler = { [weak self] _, completion in
-            self?.openBrowser(url: URL(string: "https://www.youtube.com"))
-            completion()
-        }
-        items.append(ytItem)
-
-        let wikiItem = CPListItem(text: "Wikipedia", detailText: "https://www.wikipedia.org", image: UIImage(systemName: "book.fill"))
-        wikiItem.handler = { [weak self] _, completion in
-            self?.openBrowser(url: URL(string: "https://www.wikipedia.org"))
-            completion()
-        }
-        items.append(wikiItem)
-
-        // 4. Close Browser button
-        let closeItem = CPListItem(
-            text: "Close Browser",
-            detailText: "Return to Home, Favorites and Cast",
-            image: UIImage(systemName: "xmark.circle")
-        )
-        closeItem.handler = { [weak self] _, completion in
-            self?.closeBrowser()
-            completion()
-        }
-        items.append(closeItem)
-
-        let section = CPListSection(items: items, header: "Web Browser: \(targetURL.host ?? "Online")", sectionIndexTitle: nil)
-        let pageTemplate = CPListTemplate(title: targetURL.host ?? "Web Browser", sections: [section])
-
-        let closeBarBtn = CPBarButton(title: "Close", handler: { [weak self] _ in
-            self?.closeBrowser()
-        })
-        pageTemplate.leadingNavigationBarButtons = [closeBarBtn]
-
-        controller.pushTemplate(pageTemplate, animated: true) { success, error in
-            if !success {
-                NSLog("DRIVEPLAY push browser page template failed: %@", String(describing: error))
-            } else {
-                NSLog("DRIVEPLAY push browser page template succeeded for: %@", CredentialRedactor.safeForLog(targetURL))
-            }
-        }
-    }
-
-    public func pushBrowserAddressBar() {
-        guard let controller = interfaceController else { return }
-        let searchDelegate = browserSearchDelegate ?? CarPlayBrowserSearchDelegate(owner: self)
-        self.browserSearchDelegate = searchDelegate
-        searchDelegate.dismissAddressBar = { [weak self] in
-            self?.popTopTemplate("the browser address bar")
-        }
-        let template = CPSearchTemplate()
-        template.delegate = searchDelegate
-        controller.pushTemplate(template, animated: true) { success, error in
-            if !success {
-                NSLog("DRIVEPLAY push browser address bar failed: %@", String(describing: error))
-            }
-        }
-    }
-
-    public func pushCurrentPageLinks() {
-        guard let controller = interfaceController else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let links = await CarBrowserStream.shared.fetchNavigableLinks()
-            var items: [CPListItem] = []
-
-            if links.isEmpty {
-                let emptyItem = CPListItem(text: "No Links Found", detailText: "No clickable hyperlinks detected on current webpage")
-                items.append(emptyItem)
-            } else {
-                for link in links.prefix(25) {
-                    let title = link.title.isEmpty ? link.href : link.title
-                    let item = CPListItem(text: title, detailText: link.href, image: UIImage(systemName: "link"))
-                    item.handler = { [weak self] _, completion in
-                        CarBrowserStream.shared.execute(command: .selectLink(link.href))
-                        self?.popTopTemplate("links list")
-                        completion()
-                    }
-                    items.append(item)
-                }
-            }
-
-            let host = URL(string: CarBrowserStream.shared.address)?.host ?? "Page"
-            let section = CPListSection(items: items, header: "Links on \(host) (\(links.count))", sectionIndexTitle: nil)
-            let template = CPListTemplate(title: "Links", sections: [section])
-            controller.pushTemplate(template, animated: true) { success, error in
-                if !success {
-                    NSLog("DRIVEPLAY push links template failed: %@", String(describing: error))
-                }
-            }
-        }
-    }
-
-    public func pushCurrentPageInputs() {
-        guard let controller = interfaceController else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let fields = await CarBrowserStream.shared.fetchFormFields()
-            var items: [CPListItem] = []
-
-            if fields.isEmpty {
-                let emptyItem = CPListItem(text: "No Input Fields Found", detailText: "No form or search inputs found on current webpage")
-                items.append(emptyItem)
-            } else {
-                for field in fields.prefix(15) {
-                    let valueText = field.value.isEmpty ? "Tap to enter text on car keyboard" : "Current: \(field.value)"
-                    let item = CPListItem(text: field.label, detailText: valueText, image: UIImage(systemName: "character.cursor.ibeam"))
-                    item.accessoryType = .disclosureIndicator
-                    item.handler = { [weak self] _, completion in
-                        self?.presentFieldInputSearchTemplate(field: field)
-                        completion()
-                    }
-                    items.append(item)
-                }
-            }
-
-            let host = URL(string: CarBrowserStream.shared.address)?.host ?? "Page"
-            let section = CPListSection(items: items, header: "Form Inputs on \(host) (\(fields.count))", sectionIndexTitle: nil)
-            let template = CPListTemplate(title: "Inputs", sections: [section])
-            controller.pushTemplate(template, animated: true) { success, error in
-                if !success {
-                    NSLog("DRIVEPLAY push inputs template failed: %@", String(describing: error))
-                }
-            }
-        }
-    }
-
-    private var fieldInputDelegate: CarPlayFieldInputSearchDelegate?
-
-    private func presentFieldInputSearchTemplate(field: PageInputField) {
-        guard let controller = interfaceController else { return }
-        let delegate = CarPlayFieldInputSearchDelegate(owner: self, field: field)
-        self.fieldInputDelegate = delegate
-        delegate.dismissKeyboard = { [weak self] in
-            self?.popTopTemplate("field input keyboard")
-        }
-        let template = CPSearchTemplate()
-        template.delegate = delegate
-        controller.pushTemplate(template, animated: true) { success, error in
-            if !success {
-                NSLog("DRIVEPLAY push field input template failed: %@", String(describing: error))
-            }
-        }
-    }
-
-    public func closeBrowser() {
-        NSLog("DRIVEPLAY CarPlay closeBrowser requested: returning to Home")
-        CarBrowserStream.shared.stop()
-        interfaceController?.popToRootTemplate(animated: true) { _, _ in }
-        refreshBrowserTab()
     }
 
     // MARK: - What a row asks for
@@ -575,6 +463,54 @@ public final class CarPlaySceneDelegate: UIResponder,
         ScreenShareService.shared.startForTheCar()
         Self.prepareNowPlaying()
         refreshCast()
+        refreshMirror()
+        if ScreenShareService.shared.state == .sharing {
+            redirectToMirroringScreen()
+        } else if let mirrorTemplate, let tabBarTemplate {
+            if #available(iOS 17.0, *) {
+                tabBarTemplate.select(mirrorTemplate)
+            }
+        }
+        // Pop the system broadcast picker on the phone so the user just taps
+        // "Start Broadcast" — no manual Control Center trip needed.
+        CarPlaySceneDelegate.triggerBroadcastPicker()
+    }
+
+    /// Programmatically presses the hidden RPSystemBroadcastPickerView button
+    /// that is embedded in the Cast screen. Because CarPlay runs in a separate
+    /// process, the picker must be shown on the main UIWindowScene, not on the
+    /// CPWindow. This is the same mechanism the Cast tab uses when the user
+    /// taps the big green "Broadcast iPhone Screen" card on the phone.
+    static func triggerBroadcastPicker() {
+        DispatchQueue.main.async {
+            // Find or create a tiny invisible picker pinned to the key window.
+            let tag = 88_421
+            let keyWindow = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first { $0.session.role == .windowApplication }?
+                .windows.first { $0.isKeyWindow }
+            guard let window = keyWindow else { return }
+
+            let picker: RPSystemBroadcastPickerView
+            if let existing = window.viewWithTag(tag) as? RPSystemBroadcastPickerView {
+                picker = existing
+            } else {
+                picker = RPSystemBroadcastPickerView(frame: CGRect(x: -200, y: -200, width: 1, height: 1))
+                picker.tag = tag
+                picker.preferredExtension = ScreenShareService.broadcastExtensionIdentifier
+                picker.showsMicrophoneButton = false
+                picker.alpha = 0.011          // invisible but hittable
+                window.addSubview(picker)
+            }
+
+            // Simulate a tap on the hidden button — same technique as FullCardBroadcastPickerUIView.
+            for sub in picker.subviews {
+                if let btn = sub as? UIButton {
+                    btn.sendActions(for: .touchUpInside)
+                    break
+                }
+            }
+        }
     }
 
     func stopScreenShare() {
@@ -584,6 +520,7 @@ public final class CarPlaySceneDelegate: UIResponder,
         ScreenShareService.shared.stop()
         ScreenShareService.shared.stopRelay()
         refreshCast()
+        refreshMirror()
     }
 
     // MARK: - Playback signal
@@ -597,12 +534,26 @@ public final class CarPlaySceneDelegate: UIResponder,
     /// video when this build can have it.
     @available(iOS 26.4, *)
     static func playbackConfiguration(prefersVideo: Bool) -> CPPlaybackConfiguration {
-        CPPlaybackConfiguration(
-            preferredPresentation: prefersVideo ? .video : .audio,
+        let presentation: CPPlaybackConfiguration.Presentation = prefersVideo ? .video : .audio
+        carPlaybackLog.info("DRIVEPLAY [handoff 4/5] CPPlaybackConfiguration offered: preferredPresentation=\(prefersVideo ? "video" : "audio"), action=play")
+        return CPPlaybackConfiguration(
+            preferredPresentation: presentation,
             playbackAction: .play,
             elapsedTime: .zero,
             duration: .zero
         )
+    }
+
+    // MARK: - CPSessionConfigurationDelegate
+
+    public func sessionConfiguration(_ sessionConfiguration: CPSessionConfiguration,
+                                     limitedUserInterfacesChanged limitedUserInterfaces: CPLimitableUserInterface) {
+        carPlaybackLog.info("DRIVEPLAY CarPlay limitedUserInterfaces changed: \(limitedUserInterfaces.rawValue)")
+    }
+
+    public func sessionConfiguration(_ sessionConfiguration: CPSessionConfiguration,
+                                     contentStyleChanged contentStyle: CPContentStyle) {
+        carPlaybackLog.info("DRIVEPLAY CarPlay contentStyle changed: \(contentStyle.rawValue)")
     }
 
     /// True when this build carries the CarPlay video entitlement.
@@ -748,141 +699,5 @@ public final class CarPlaySceneDelegate: UIResponder,
             searchRows[searchRowOrder.removeFirst()] = nil
         }
         return item
-    }
-}
-
-final class CarPlayBrowserSearchDelegate: NSObject, CPSearchTemplateDelegate {
-    weak var owner: CarPlaySceneDelegate?
-    var dismissAddressBar: () -> Void = {}
-    private var backRow: CPListItem?
-    private var resultURLs: [ObjectIdentifier: URL] = [:]
-
-    init(owner: CarPlaySceneDelegate?) {
-        self.owner = owner
-    }
-
-    func searchTemplate(_ searchTemplate: CPSearchTemplate,
-                        updatedSearchText searchText: String,
-                        completionHandler: @escaping ([CPListItem]) -> Void) {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var items: [CPListItem] = []
-        resultURLs.removeAll()
-
-        let back = backRow ?? CPListItem(text: "Back to Browser", detailText: nil, image: UIImage(systemName: "chevron.backward"))
-        backRow = back
-        items.append(back)
-
-        if !query.isEmpty {
-            let urlString: String
-            let detail: String
-            if query.contains(".") && !query.contains(" ") {
-                urlString = query.hasPrefix("http") ? query : "https://\(query)"
-                detail = "Navigate to \(urlString)"
-            } else {
-                let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
-                urlString = "https://www.google.com/search?q=\(encoded)"
-                detail = "Search Google for '\(query)'"
-            }
-            if let target = URL(string: urlString) {
-                let goItem = CPListItem(text: query, detailText: detail, image: UIImage(systemName: "arrow.right.circle.fill"))
-                resultURLs[ObjectIdentifier(goItem)] = target
-                items.append(goItem)
-            }
-        }
-
-        let bookmarks: [(String, String, String)] = [
-            ("Google", "Search the web", "https://www.google.com"),
-            ("YouTube", "Watch videos & streams", "https://www.youtube.com"),
-            ("Wikipedia", "The free encyclopedia", "https://www.wikipedia.org"),
-            ("Reddit", "Dive into anything", "https://www.reddit.com")
-        ]
-        for (name, desc, urlStr) in bookmarks {
-            if query.isEmpty || name.localizedCaseInsensitiveContains(query) {
-                if let u = URL(string: urlStr) {
-                    let bItem = CPListItem(text: name, detailText: desc, image: UIImage(systemName: "globe"))
-                    resultURLs[ObjectIdentifier(bItem)] = u
-                    items.append(bItem)
-                }
-            }
-        }
-        completionHandler(items)
-    }
-
-    func searchTemplate(_ searchTemplate: CPSearchTemplate,
-                        selectedResult item: CPListItem,
-                        completionHandler: @escaping () -> Void) {
-        if let back = backRow, item === back {
-            dismissAddressBar()
-            completionHandler()
-            return
-        }
-        if let targetURL = resultURLs[ObjectIdentifier(item)] {
-            owner?.openBrowser(url: targetURL)
-            dismissAddressBar()
-        }
-        completionHandler()
-    }
-
-    @objc func searchTemplateSearchButtonPressed(_ searchTemplate: CPSearchTemplate) {
-        if let firstURL = resultURLs.values.first {
-            owner?.openBrowser(url: firstURL)
-            dismissAddressBar()
-        }
-    }
-}
-
-final class CarPlayFieldInputSearchDelegate: NSObject, CPSearchTemplateDelegate {
-    weak var owner: CarPlaySceneDelegate?
-    let field: PageInputField
-    var dismissKeyboard: () -> Void = {}
-    private var backRow: CPListItem?
-    private var submitRow: CPListItem?
-    private var currentText: String = ""
-
-    init(owner: CarPlaySceneDelegate?, field: PageInputField) {
-        self.owner = owner
-        self.field = field
-    }
-
-    func searchTemplate(_ searchTemplate: CPSearchTemplate,
-                        updatedSearchText searchText: String,
-                        completionHandler: @escaping ([CPListItem]) -> Void) {
-        self.currentText = searchText
-        var items: [CPListItem] = []
-
-        let back = backRow ?? CPListItem(text: "Cancel", detailText: nil, image: UIImage(systemName: "chevron.backward"))
-        backRow = back
-        items.append(back)
-
-        if !searchText.isEmpty {
-            let submit = CPListItem(text: "Set: \"\(searchText)\"", detailText: "Apply text to \(field.label)", image: UIImage(systemName: "checkmark.circle.fill"))
-            submitRow = submit
-            items.append(submit)
-        }
-
-        completionHandler(items)
-    }
-
-    func searchTemplate(_ searchTemplate: CPSearchTemplate,
-                        selectedResult item: CPListItem,
-                        completionHandler: @escaping () -> Void) {
-        if let back = backRow, item === back {
-            dismissKeyboard()
-            completionHandler()
-            return
-        }
-        if let submit = submitRow, item === submit {
-            submitTextAndFinish(currentText)
-        }
-        completionHandler()
-    }
-
-    @objc func searchTemplateSearchButtonPressed(_ searchTemplate: CPSearchTemplate) {
-        submitTextAndFinish(currentText)
-    }
-
-    private func submitTextAndFinish(_ text: String) {
-        CarBrowserStream.shared.setFieldValue(id: field.id, text: text)
-        dismissKeyboard()
     }
 }

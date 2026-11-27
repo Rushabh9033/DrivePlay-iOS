@@ -15,19 +15,14 @@ protocol CarPlayTabActions: AnyObject {
     func togglePlayback()
     func startScreenShare()
     func stopScreenShare()
-    func openBrowser(url: URL?)
-    func closeBrowser()
-    func pushBrowserAddressBar()
-    func pushCurrentPageLinks()
-    func pushCurrentPageInputs()
 }
 
-/// The four tabs the car's screen is built from: Home, Favorites, Cast, and Browser.
+/// The four tabs the car's screen is built from: Home, Favorites, Cast, and Mirror.
 enum CarPlayTab: String, CaseIterable {
     case home = "Home"
     case favorites = "Favorites"
     case cast = "Cast"
-    case browser = "Browser"
+    case mirror = "Mirror"
 
     /// The tab's icon — a template image, so the system paints it with its own
     /// colours. A tint of ours paints the whole tab bar green, and the car is
@@ -41,7 +36,7 @@ enum CarPlayTab: String, CaseIterable {
         case .home: return "house.fill"
         case .favorites: return "heart.fill"
         case .cast: return "airplayvideo"
-        case .browser: return "globe"
+        case .mirror: return "rectangle.inset.filled.and.person.filled"
         }
     }
 }
@@ -331,6 +326,77 @@ enum CarPlayTemplates {
         ]
     }
 
+    // MARK: - Mirror (Dedicated CarPlay Screen Mirroring Tab)
+
+    /// Dedicated mirroring screen on CarPlay — automatically selected when
+    /// iPhone broadcast/mirroring starts so the driver lands straight on live
+    /// mirror video & quick Stop controls.
+    static func mirrorSections(state: CarPlayCastState,
+                               owner: CarPlayTabActions?,
+                               prefersVideo: Bool) -> [CPListSection] {
+        let primaryTitle: String
+        let primaryDetail: String
+        let primarySymbol: String
+
+        switch state.share {
+        case .sharing:
+            primaryTitle = "Live iPhone Screen"
+            primaryDetail = state.shareURL.map { "Mirroring active · \($0)" }
+                ?? "Mirroring active · Tap to view full car video"
+            primarySymbol = "play.tv.fill"
+        case .starting:
+            primaryTitle = "Connecting Mirror Stream…"
+            primaryDetail = "Preparing direct low-latency iPhone video feed"
+            primarySymbol = "dot.radiowaves.left.and.right"
+        case .idle:
+            primaryTitle = "Start Screen Mirroring"
+            primaryDetail = "On iPhone: Settings → Screen Mirroring → Broadcast Full iPhone Screen"
+            primarySymbol = "record.circle"
+        case .failed(let reason):
+            primaryTitle = "Retry Screen Mirroring"
+            primaryDetail = reason
+            primarySymbol = "exclamationmark.triangle"
+        }
+
+        let liveRow = CPListItem(
+            text: primaryTitle,
+            detailText: primaryDetail,
+            image: UIImage(systemName: primarySymbol)
+        )
+        if #available(iOS 26.4, *) {
+            liveRow.playbackConfiguration = CarPlaySceneDelegate.playbackConfiguration(prefersVideo: prefersVideo)
+        }
+        liveRow.handler = { _, completion in
+            owner?.startScreenShare()
+            completion()
+        }
+
+        var items: [CPListItem] = [liveRow]
+        if state.share.isRunning {
+            let stopRow = CPListItem(
+                text: "Stop Mirroring",
+                detailText: "Ends live screen broadcast on the car display",
+                image: UIImage(systemName: "stop.circle.fill")
+            )
+            stopRow.handler = { _, completion in
+                owner?.stopScreenShare()
+                completion()
+            }
+            items.append(stopRow)
+        }
+
+        return [
+            CPListSection(
+                items: items,
+                header: "iPhone Screen Mirror",
+                headerSubtitle: state.share == .sharing ? "Direct Low-Latency Feed Active" : "Ready for iPhone Broadcast",
+                headerImage: nil,
+                headerButton: nil,
+                sectionIndexTitle: nil
+            )
+        ]
+    }
+
     /// What the share is doing — the real state, not a promise.
     private static func shareDetail(_ state: CarPlayCastState) -> String {
         switch state.share {
@@ -516,142 +582,6 @@ enum CarPlayTemplates {
 
         let section = CPListSection(items: items, header: nil, sectionIndexTitle: nil)
         return CPListTemplate(title: title, sections: [section])
-    }
-
-    // MARK: - Browser
-
-    /// The dedicated browser section on CarPlay.
-    @MainActor
-    static func browserSections(owner: CarPlayTabActions?) -> [CPListSection] {
-        var items: [CPListTemplateItem] = []
-
-        let stream = CarBrowserStream.shared
-        let currentHost = URL(string: stream.address)?.host ?? (stream.address.isEmpty ? "example.com" : stream.address)
-
-        let openBrowserItem = CPListItem(
-            text: stream.isRunning ? "▶ Live Web View (Active)" : "▶ Watch & Browse Live Webpage",
-            detailText: stream.isRunning ? "Now Streaming: \(currentHost)" : "Tap to launch live WebKit video stream",
-            image: UIImage(systemName: "safari")
-        )
-        if #available(iOS 26.4, *) {
-            openBrowserItem.playbackConfiguration = CPPlaybackConfiguration(
-                preferredPresentation: .video,
-                playbackAction: .play,
-                elapsedTime: .zero,
-                duration: .zero
-            )
-        }
-        openBrowserItem.handler = { _, completion in
-            let url = URL(string: stream.address) ?? URL(string: "https://example.com")
-            owner?.openBrowser(url: url)
-            completion()
-        }
-        items.append(openBrowserItem)
-
-        let searchItem = CPListItem(
-            text: "⌨️ Type URL or Search...",
-            detailText: "CarPlay on-screen keyboard",
-            image: UIImage(systemName: "magnifyingglass")
-        )
-        searchItem.accessoryType = .disclosureIndicator
-        searchItem.handler = { _, completion in
-            owner?.pushBrowserAddressBar()
-            completion()
-        }
-        items.append(searchItem)
-
-        let scrollDownItem = CPListItem(
-            text: "📜 Scroll Down",
-            detailText: "Scroll webpage down",
-            image: UIImage(systemName: "chevron.down")
-        )
-        scrollDownItem.handler = { _, completion in
-            stream.execute(command: .scrollDown)
-            completion()
-        }
-        items.append(scrollDownItem)
-
-        let scrollUpItem = CPListItem(
-            text: "📜 Scroll Up",
-            detailText: "Scroll webpage up",
-            image: UIImage(systemName: "chevron.up")
-        )
-        scrollUpItem.handler = { _, completion in
-            stream.execute(command: .scrollUp)
-            completion()
-        }
-        items.append(scrollUpItem)
-
-        let linksItem = CPListItem(
-            text: "🔗 Links on Current Page",
-            detailText: "Browse and select links on \(currentHost)",
-            image: UIImage(systemName: "list.bullet")
-        )
-        linksItem.accessoryType = .disclosureIndicator
-        linksItem.handler = { _, completion in
-            owner?.pushCurrentPageLinks()
-            completion()
-        }
-        items.append(linksItem)
-
-        let inputsItem = CPListItem(
-            text: "📝 Form Inputs on Current Page",
-            detailText: "Select input fields to type on car screen",
-            image: UIImage(systemName: "character.cursor.ibeam")
-        )
-        inputsItem.accessoryType = .disclosureIndicator
-        inputsItem.handler = { _, completion in
-            owner?.pushCurrentPageInputs()
-            completion()
-        }
-        items.append(inputsItem)
-
-        let reloadItem = CPListItem(
-            text: "🔄 Reload Webpage",
-            detailText: "Refresh live DOM and video stream",
-            image: UIImage(systemName: "arrow.clockwise")
-        )
-        reloadItem.handler = { _, completion in
-            stream.execute(command: .reload)
-            completion()
-        }
-        items.append(reloadItem)
-
-        let backItem = CPListItem(
-            text: "⬅ Back",
-            detailText: "Navigate back in browser history",
-            image: UIImage(systemName: "chevron.backward")
-        )
-        backItem.handler = { _, completion in
-            stream.execute(command: .back)
-            completion()
-        }
-        items.append(backItem)
-
-        let forwardItem = CPListItem(
-            text: "➡ Forward",
-            detailText: "Navigate forward in browser history",
-            image: UIImage(systemName: "chevron.forward")
-        )
-        forwardItem.handler = { _, completion in
-            stream.execute(command: .forward)
-            completion()
-        }
-        items.append(forwardItem)
-
-        let closeItem = CPListItem(
-            text: "Close Browser",
-            detailText: "Return to Home, Favorites and Cast",
-            image: UIImage(systemName: "xmark.circle")
-        )
-        closeItem.handler = { _, completion in
-            owner?.closeBrowser()
-            completion()
-        }
-        items.append(closeItem)
-
-        let section = CPListSection(items: items, header: "CarPlay Web Browser (\(currentHost))", sectionIndexTitle: nil)
-        return [section]
     }
 }
 

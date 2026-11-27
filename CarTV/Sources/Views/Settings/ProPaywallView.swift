@@ -7,52 +7,45 @@ public struct ProPaywallView: View {
     public init() {}
 
     public var body: some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                Image(systemName: storeManager.isProUnlocked ? "checkmark.seal.fill" : "seal.fill")
-                    .font(.system(size: 60))
-                    .foregroundColor(CarTVTheme.accent)
+        VStack(spacing: 16) {
+            Image(systemName: storeManager.isProUnlocked ? "checkmark.seal.fill" : "seal.fill")
+                .font(.system(size: 60))
+                .foregroundColor(CarTVTheme.accent)
 
-                Text(storeManager.isProUnlocked ? "Pro is unlocked" : "DrivePlay Pro")
-                    .font(.title2.weight(.bold))
-                    .foregroundColor(CarTVTheme.textPrimary)
+            Text(storeManager.isProUnlocked ? "Pro is unlocked" : "DrivePlay Pro")
+                .font(.title2.weight(.bold))
+                .foregroundColor(CarTVTheme.textPrimary)
 
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundColor(CarTVTheme.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
+            Text(message)
+                .font(.subheadline)
+                .foregroundColor(CarTVTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
 
-                // The buy button only shows once the store offers the upgrade.
-                if let product = storeManager.proProduct, !storeManager.isProUnlocked {
-                    Button {
-                        Task { await storeManager.purchase(product) }
-                    } label: {
-                        Text("Buy Pro · \(product.displayPrice)")
-                    }
-                    .buttonStyle(.borderedProminent)
+            // The buy button only shows once the store offers the upgrade.
+            if let product = storeManager.proProduct, !storeManager.isProUnlocked {
+                Button {
+                    Task { await storeManager.purchase(product) }
+                } label: {
+                    Text("Buy Pro · \(product.displayPrice)")
                 }
-
-                Button("Restore Purchases") {
-                    Task { await storeManager.restorePurchases() }
-                }
-                .font(.footnote)
-
-                if let message = storeManager.lastErrorMessage {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundColor(CarTVTheme.textSecondary)
-                }
+                .buttonStyle(.borderedProminent)
             }
-            .padding()
-            .navigationTitle("CarTV Status")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
+
+            Button("Restore Purchases") {
+                Task { await storeManager.restorePurchases() }
+            }
+            .font(.footnote)
+
+            if let message = storeManager.lastErrorMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundColor(CarTVTheme.textSecondary)
             }
         }
+        .padding()
+        .navigationTitle("DrivePlay Pro")
+        .navigationBarTitleDisplayMode(.inline)
         .task { await storeManager.prepare() }
     }
 

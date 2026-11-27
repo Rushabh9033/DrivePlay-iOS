@@ -12,7 +12,7 @@ extension InCarAutomotiveController {
         capsuleTabBar.layer.masksToBounds = true
         topBarView.addSubview(capsuleTabBar)
         
-        let titles = ["Home", "Favorites", "Cast", "Browser"]
+        let titles = ["Home", "Favorites", "Cast"]
         let tabStack = UIStackView()
         tabStack.axis = .horizontal
         tabStack.distribution = .fillEqually
@@ -75,17 +75,7 @@ extension InCarAutomotiveController {
         homeContainer.isHidden = (tab != .home)
         favoritesContainer.isHidden = (tab != .favorites)
         castContainer.isHidden = (tab != .cast)
-        
-        if tab == .browser {
-            if let wv = webView, !wv.isHidden {
-                browserContainer.isHidden = false
-            } else {
-                openBrowser(url: URL(string: "https://m.youtube.com")!)
-            }
-        } else {
-            browserContainer.isHidden = true
-        }
-        
+
         // When Cast tab is selected, show the mirror view directly
         if tab == .cast {
             showMirror()

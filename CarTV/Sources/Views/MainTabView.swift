@@ -24,14 +24,6 @@ public struct MainTabView: View {
                 .tag(MainTab.home)
 
                 NavigationStack {
-                    InAppBrowserView()
-                }
-                .tabItem {
-                    Label("Browser", systemImage: "safari")
-                }
-                .tag(MainTab.browser)
-
-                NavigationStack {
                     UniversalOfflineVaultView()
                 }
                 .tabItem {
@@ -86,8 +78,8 @@ public struct MainTabView: View {
             if shows { tabBarHeight = Self.tabBarHeightInWindow() }
         }
         .onAppear {
-            NSLog("DRIVEPLAY [MainTabView] onAppear invoked - 5 tabs active")
-            print("DRIVEPLAY [MainTabView] onAppear invoked - 5 tabs active")
+            NSLog("DRIVEPLAY [MainTabView] onAppear invoked - 4 tabs active")
+            print("DRIVEPLAY [MainTabView] onAppear invoked - 4 tabs active")
             fflush(stdout)
             // The orientation notification is only posted while the device is
             // generating them. Without this the handler below never runs and

@@ -39,26 +39,33 @@ final class VideoOutputHost {
         if let view, view.playerLayer.player === player { return }
         detach()
 
-        let view = PlayerUIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
+        let rect = CGRect(x: 0, y: 0, width: 160, height: 90)
+        let view = PlayerUIView(frame: rect)
         view.playerLayer.player = player
         view.playerLayer.videoGravity = .resizeAspect
         self.view = view
 
-        guard let scene = Self.phoneScene() else { return }
+        guard let scene = Self.phoneScene() else {
+            carPlaybackLog.error("VideoOutputHost.attach: NO phoneScene available among \(UIApplication.shared.connectedScenes.count) scenes!")
+            return
+        }
         let window = UIWindow(windowScene: scene)
-        window.frame = view.bounds
-        // Nearly invisible, but not hidden: a hidden window renders nothing.
-        window.alpha = 0.02
-        window.addSubview(view)
-        // Not made key — the app's own window has to stay the key one.
+        window.frame = rect
+        window.windowLevel = UIWindow.Level(UIWindow.Level.normal.rawValue - 1)
+        window.alpha = 0.05
+        let vc = UIViewController()
+        vc.view = view
+        window.rootViewController = vc
         window.isHidden = false
         self.window = window
+        carPlaybackLog.info("VideoOutputHost.attach: successfully attached output window to scene \(scene.session.role.rawValue)")
     }
 
     func detach() {
         view?.playerLayer.player = nil
         view?.removeFromSuperview()
         view = nil
+        window?.rootViewController = nil
         window?.isHidden = true
         window = nil
     }

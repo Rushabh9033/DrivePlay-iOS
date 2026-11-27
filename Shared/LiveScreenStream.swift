@@ -3,6 +3,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import Network
 
 /// The parts of the screen-share chain that the app **and** the broadcast
@@ -58,6 +59,8 @@ public final class LiveScreenWriter: NSObject, AVAssetWriterDelegate {
     private var nextIndex = 0
     private var ready = false
     private var readyCallback: (() -> Void)?
+    private var pendingFrames = 0
+    private let maxPendingFrames = 3
 
     /// Called once, when there is something to serve.
     public var onReady: (() -> Void)? {
@@ -69,15 +72,15 @@ public final class LiveScreenWriter: NSObject, AVAssetWriterDelegate {
     /// player that is a little behind the live edge still finds the segment it
     /// asks for — a 404 kills the player item for good, and AVFoundation never
     /// retries.
-    private let storedFragments = 30
-    /// How many fragments the playlist lists.
-    private let advertisedFragments = 10
+    private let storedFragments = 60
+    /// How many fragments the playlist lists (sliding window of 4 low-latency segments ≈ 1.6s).
+    private let advertisedFragments = 4
 
     private init(writer: AVAssetWriter) {
         self.writer = writer
         super.init()
         writer.outputFileTypeProfile = .mpeg4AppleHLS
-        writer.preferredOutputSegmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
+        writer.preferredOutputSegmentInterval = CMTime(seconds: 0.4, preferredTimescale: 600)
         writer.delegate = self
     }
 
@@ -90,9 +93,28 @@ public final class LiveScreenWriter: NSObject, AVAssetWriterDelegate {
     // MARK: Frames
 
     /// Adds one captured frame. Safe to call from any thread.
+    ///
+    /// Drops frames when more than `maxPendingFrames` are already queued for
+    /// encoding so a burst of 60 fps ReplayKit frames cannot exceed the
+    /// broadcast extension's 50 MB memory cap.
     public func append(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
+        lock.lock()
+        guard pendingFrames < maxPendingFrames else {
+            lock.unlock()
+            return
+        }
+        pendingFrames += 1
+        lock.unlock()
+
         queue.async { [weak self] in
-            self?.appendOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime)
+            defer {
+                self?.lock.lock()
+                self?.pendingFrames = max(0, (self?.pendingFrames ?? 1) - 1)
+                self?.lock.unlock()
+            }
+            autoreleasepool {
+                self?.appendOnQueue(pixelBuffer: pixelBuffer, presentationTime: presentationTime)
+            }
         }
     }
 
@@ -130,17 +152,22 @@ public final class LiveScreenWriter: NSObject, AVAssetWriterDelegate {
         ) == noErr, let format = formatDescription else { return nil }
 
         let size = CMVideoFormatDescriptionGetDimensions(format)
+        let compressionProperties: [String: Any] = [
+            AVVideoAverageBitRateKey: 3_000_000,
+            AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel,
+            AVVideoMaxKeyFrameIntervalKey: 12,
+            AVVideoMaxKeyFrameIntervalDurationKey: 0.4,
+            AVVideoExpectedSourceFrameRateKey: 30,
+            AVVideoAllowFrameReorderingKey: false
+        ]
+
         let input = AVAssetWriterInput(
             mediaType: .video,
             outputSettings: [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: Int(size.width),
                 AVVideoHeightKey: Int(size.height),
-                AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 2_500_000,
-                    AVVideoMaxKeyFrameIntervalKey: 30,
-                    AVVideoAllowFrameReorderingKey: false
-                ]
+                AVVideoCompressionPropertiesKey: compressionProperties
             ],
             sourceFormatHint: format
         )
@@ -213,6 +240,9 @@ public final class LiveScreenWriter: NSObject, AVAssetWriterDelegate {
         }
     }
 
+    /// When true, serves a finite VOD playlist with #EXT-X-ENDLIST.
+    public var isVOD: Bool = false
+
     /// The fragments in the window, read under the lock.
     public var currentFragments: [Fragment] {
         lock.lock()
@@ -226,24 +256,30 @@ public final class LiveScreenWriter: NSObject, AVAssetWriterDelegate {
     /// The segment names are relative to the playlist's own folder — the
     /// playlist is served from `/<token>/`, so `init.mp4` resolves to
     /// `/<token>/init.mp4`. The token is enforced by the request path.
-    public func playlist() -> Data? {
+    public func playlist(asVOD: Bool = false) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        guard let initialisation, !fragments.isEmpty else { return nil }
-        // The playlist lists the newest fragments; the older ones are kept so
-        // that a player which is a little behind still finds what it asks for.
-        let listed = Array(fragments.suffix(advertisedFragments))
-        let target = max(1, Int((listed.map { $0.duration }.max() ?? 1).rounded(.up)))
+        guard initialisation != nil, !fragments.isEmpty else { return nil }
+        let serveVOD = asVOD || isVOD
+        let listed = serveVOD ? fragments : Array(fragments.suffix(advertisedFragments))
+        let maxDuration = listed.map { $0.duration }.max() ?? 0.4
+        let target = max(1, Int(ceil(maxDuration)))
         var text = """
         #EXTM3U
         #EXT-X-VERSION:7
         #EXT-X-TARGETDURATION:\(target)
         #EXT-X-MEDIA-SEQUENCE:\(listed[0].index)
-        #EXT-X-MAP:URI="init.mp4"
-
+        #EXT-X-INDEPENDENT-SEGMENTS
         """
+        if serveVOD {
+            text += "\n#EXT-X-PLAYLIST-TYPE:VOD"
+        }
+        text += "\n#EXT-X-MAP:URI=\"init.mp4\"\n\n"
         for fragment in listed {
             text += "#EXTINF:\(String(format: "%.3f", fragment.duration)),\nfrag-\(fragment.index).m4s\n"
+        }
+        if serveVOD {
+            text += "#EXT-X-ENDLIST\n"
         }
         return Data(text.utf8)
     }
@@ -338,6 +374,19 @@ public final class ScreenStreamServer {
         connection.start(queue: queue)
         var buffer = Data()
 
+        func processBuffer() {
+            if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                let request = String(decoding: buffer[buffer.startIndex..<end.upperBound], as: UTF8.self)
+                buffer.removeSubrange(buffer.startIndex..<end.upperBound)
+                let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                self.respond(to: path, on: connection) {
+                    processBuffer()
+                }
+            } else {
+                pump()
+            }
+        }
+
         func pump() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, _, error in
                 guard let self, let data, error == nil else {
@@ -345,20 +394,11 @@ public final class ScreenStreamServer {
                     return
                 }
                 buffer.append(data)
-                // A request that never ends must not eat the memory: the
-                // server is reachable from the whole local network.
-                guard buffer.count <= 16 * 1024 else {
+                guard buffer.count <= 64 * 1024 else {
                     connection.cancel()
                     return
                 }
-                guard let end = buffer.range(of: Data("\r\n\r\n".utf8)) else {
-                    pump()
-                    return
-                }
-                let request = String(decoding: buffer[buffer.startIndex..<end.upperBound], as: UTF8.self)
-                buffer.removeSubrange(buffer.startIndex..<end.upperBound)
-                let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
-                self.respond(to: path, on: connection) { pump() }
+                processBuffer()
             }
         }
         pump()
@@ -373,9 +413,16 @@ public final class ScreenStreamServer {
             return
         }
 
-        switch String(path.dropFirst(prefix.count)) {
-        case "/live.m3u8":
-            guard let playlist = writer.playlist() else {
+        let resource = String(path.dropFirst(prefix.count))
+        switch resource {
+        case "/browser.m3u8", "/live.m3u8":
+            guard let playlist = writer.playlist(asVOD: false) else {
+                send(status: "503 Service Unavailable", type: "text/plain", body: Data("The stream is not ready".utf8), on: connection, then: then)
+                return
+            }
+            send(status: "200 OK", type: "application/vnd.apple.mpegurl", body: playlist, on: connection, then: then)
+        case "/vod.m3u8":
+            guard let playlist = writer.playlist(asVOD: true) else {
                 send(status: "503 Service Unavailable", type: "text/plain", body: Data("The stream is not ready".utf8), on: connection, then: then)
                 return
             }
@@ -386,10 +433,9 @@ public final class ScreenStreamServer {
                 return
             }
             send(status: "200 OK", type: "video/mp4", body: data, on: connection, then: then)
-        case "/":
+        case "", "/":
             send(status: "200 OK", type: "text/html; charset=utf-8", body: Data(Self.page.utf8), on: connection, then: then)
         default:
-            let resource = String(path.dropFirst(prefix.count))
             if resource.hasPrefix("/frag-"), resource.hasSuffix(".m4s"),
                let index = Int(resource.dropFirst("/frag-".count).dropLast(".m4s".count)),
                let data = writer.fragment(index: index) {
@@ -401,18 +447,14 @@ public final class ScreenStreamServer {
     }
 
     private func send(status: String, type: String, body: Data, on connection: NWConnection, then: @escaping () -> Void) {
-        let header = """
-        HTTP/1.1 \(status)\r
-        Content-Type: \(type)\r
-        Content-Length: \(body.count)\r
-        Cache-Control: no-store\r
-        \r
-
-        """
-        connection.send(content: Data(header.utf8), completion: .contentProcessed { _ in
-            connection.send(content: body, completion: .contentProcessed { _ in
-                then()
-            })
+        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-cache, no-store, must-revalidate\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n"
+        var packet = Data(header.utf8)
+        packet.append(body)
+        connection.send(content: packet, completion: .contentProcessed { error in
+            if let error {
+                NSLog("ScreenStreamServer send error: %@", error.localizedDescription)
+            }
+            then()
         })
     }
 
@@ -441,8 +483,16 @@ public enum ScreenFrameScaler {
     /// the canvas is too; a portrait phone gets bars on the sides.
     public static let canvas = CGSize(width: 1280, height: 720)
 
-    public static func scale(_ source: CVPixelBuffer, context: CIContext) -> CVPixelBuffer? {
-        fit(CIImage(cvPixelBuffer: source), context: context)
+    public static func scale(
+        _ source: CVPixelBuffer,
+        orientation: CGImagePropertyOrientation = .up,
+        context: CIContext
+    ) -> CVPixelBuffer? {
+        var image = CIImage(cvPixelBuffer: source)
+        if orientation != .up {
+            image = image.oriented(orientation)
+        }
+        return fitYUV420(image, context: context) ?? fit(image, context: context)
     }
 
     /// Draws the picture onto the canvas, scaled to fit and centred.
@@ -490,6 +540,78 @@ public enum ScreenFrameScaler {
         )
         return scaled
     }
+
+    private static let yuvPool: CVPixelBufferPool? = {
+        let poolAttrs: [CFString: Any] = [
+            kCVPixelBufferPoolMinimumBufferCountKey: 8
+        ]
+        let bufferAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey: Int(canvas.width),
+            kCVPixelBufferHeightKey: Int(canvas.height),
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        var pool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, bufferAttrs as CFDictionary, &pool)
+        return pool
+    }()
+
+    /// Draws the picture onto the canvas in native YUV420 (BiPlanar Video Range, yuv420p)
+    /// backed by an IOSurface, optimal for hardware H.264 encoding and AVPlayer playback.
+    public static func fitYUV420(_ image: CIImage, context: CIContext) -> CVPixelBuffer? {
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let factor = min(canvas.width / extent.width, canvas.height / extent.height)
+        let width = extent.width * factor
+        let height = extent.height * factor
+
+        var scaled: CVPixelBuffer?
+        if let pool = yuvPool {
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &scaled)
+        }
+        if scaled == nil {
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            ]
+            guard CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                Int(canvas.width),
+                Int(canvas.height),
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                attrs as CFDictionary,
+                &scaled
+            ) == noErr, let _ = scaled else { return nil }
+        }
+        guard let output = scaled else { return nil }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bounds = CGRect(origin: .zero, size: canvas)
+        context.render(
+            CIImage(color: CIColor.black).cropped(to: bounds),
+            to: output,
+            bounds: bounds,
+            colorSpace: colorSpace
+        )
+        context.render(
+            image.transformed(by: CGAffineTransform(scaleX: factor, y: factor)),
+            to: output,
+            bounds: CGRect(
+                x: (canvas.width - width) / 2,
+                y: (canvas.height - height) / 2,
+                width: width,
+                height: height
+            ),
+            colorSpace: colorSpace
+        )
+        CVBufferSetAttachment(output, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(output, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        return output
+    }
 }
 
 // MARK: - Relay channel
@@ -513,10 +635,22 @@ public enum ScreenRelayEndpoint {
         "\(port) \(token)\n"
     }
 
+    /// Announces that the broadcast extension finished streaming cleanly.
+    public static func stopAnnouncement(token: String) -> String {
+        "STOP \(token)\n"
+    }
+
     /// The address the extension announced, if the line is one.
     public static func parse(_ line: String) -> (port: UInt16, token: String)? {
         let parts = line.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
         guard parts.count == 2, let port = UInt16(parts[0]), !parts[1].isEmpty else { return nil }
         return (port, parts[1])
+    }
+
+    /// Parses a broadcast-finished message sent by the extension.
+    public static func parseStop(_ line: String) -> String? {
+        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init)
+        guard parts.count == 2, parts[0] == "STOP", !parts[1].isEmpty else { return nil }
+        return parts[1]
     }
 }

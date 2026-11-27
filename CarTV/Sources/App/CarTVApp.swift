@@ -1,11 +1,26 @@
 import SwiftUI
 import CarPlay
+import os
+
+private let appLog = Logger(subsystem: "com.rushabh.cartvv", category: "App")
 
 public final class AppDelegate: NSObject, UIApplicationDelegate {
+    /// Global handset orientation policy: portrait by default everywhere in the
+    /// app, switching to landscape only while fullscreen video playback is active.
+    public static var orientationLock: UIInterfaceOrientationMask = .portrait
+
+    public func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        Self.orientationLock
+    }
+
     public func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        appLog.info("DRIVEPLAY [1] didFinishLaunchingWithOptions: START")
         NSLog("DRIVEPLAY [1] didFinishLaunchingWithOptions: START")
         print("DRIVEPLAY [1] didFinishLaunchingWithOptions: START")
         fflush(stdout)
@@ -19,6 +34,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         // broadcast extension announces its stream.
         ScreenShareService.shared.startRelay()
 
+        appLog.info("DRIVEPLAY [3] ScreenShareService relay started successfully")
         NSLog("DRIVEPLAY [3] ScreenShareService relay started successfully")
         print("DRIVEPLAY [3] ScreenShareService relay started successfully")
         fflush(stdout)
@@ -33,6 +49,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
             NSLog("DRIVEPLAY the idle timer is off (the tests are running)")
         }
 
+        appLog.info("DRIVEPLAY [4] didFinishLaunchingWithOptions: DONE")
         NSLog("DRIVEPLAY [4] didFinishLaunchingWithOptions: DONE")
         print("DRIVEPLAY [4] didFinishLaunchingWithOptions: DONE")
         fflush(stdout)
@@ -45,20 +62,14 @@ public final class AppDelegate: NSObject, UIApplicationDelegate {
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
         let msg = "DRIVEPLAY [SceneConfig] configurationForConnecting role: \(connectingSceneSession.role.rawValue)"
+        appLog.info("\(msg, privacy: .public)")
         NSLog("%@", msg)
         print(msg)
         fflush(stdout)
         
-        if connectingSceneSession.role.rawValue == "UIWindowSceneSessionRoleCarPlay" {
-            let logMsg = "DRIVEPLAY AppDelegate returning CarPlay Window Configuration for role: \(connectingSceneSession.role.rawValue)"
-            NSLog("%@", logMsg)
-            print(logMsg)
-            fflush(stdout)
-            let config = UISceneConfiguration(name: "CarPlay Window Configuration", sessionRole: connectingSceneSession.role)
-            config.delegateClass = CarPlayWindowSceneDelegate.self
-            return config
-        } else if connectingSceneSession.role == .carTemplateApplication {
+        if connectingSceneSession.role == .carTemplateApplication {
             let logMsg = "DRIVEPLAY AppDelegate returning CarPlay Configuration for role: \(connectingSceneSession.role.rawValue)"
+            appLog.info("\(logMsg, privacy: .public)")
             NSLog("%@", logMsg)
             print(logMsg)
             fflush(stdout)

@@ -3,6 +3,8 @@ import SwiftUI
 public struct ManageSourcesView: View {
     @ObservedObject var playlistStore = PlaylistStore.shared
     @State private var showAddSource: Bool = false
+
+    public init() {}
     
     public var body: some View {
         List {

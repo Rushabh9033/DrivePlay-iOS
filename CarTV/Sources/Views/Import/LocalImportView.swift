@@ -9,7 +9,10 @@ public struct LocalImportView: View {
     
     @State private var searchQuery: String = ""
     @State private var showDocumentPicker: Bool = false
+    @State private var showPhotoPicker: Bool = false
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
+
+    public init() {}
     
     private let columns = [
         GridItem(.flexible(), spacing: 18),
@@ -145,9 +148,20 @@ public struct LocalImportView: View {
                                 .padding(.horizontal, 16)
                             
                             HStack(spacing: 16) {
-                                folderShortcut(name: "Movie Files", count: "\(filteredVideos.count) items")
-                                folderShortcut(name: "Camera Roll", count: "Videos")
-                                folderShortcut(name: "Downloads", count: "Files")
+                                Button { showDocumentPicker = true } label: {
+                                    folderShortcut(name: "Movie Files", count: "\(filteredVideos.count) items")
+                                }
+                                .buttonStyle(.plain)
+
+                                Button { showPhotoPicker = true } label: {
+                                    folderShortcut(name: "Camera Roll", count: "Videos")
+                                }
+                                .buttonStyle(.plain)
+
+                                Button { showDocumentPicker = true } label: {
+                                    folderShortcut(name: "Downloads", count: "Files")
+                                }
+                                .buttonStyle(.plain)
                             }
                             .padding(.horizontal, 16)
                         }
@@ -156,6 +170,7 @@ public struct LocalImportView: View {
                     .padding(.bottom, 30)
                 }
             }
+            .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .videos)
             .sheet(isPresented: $showDocumentPicker) {
                 DocumentPickerView { url in
                     Task {
@@ -172,6 +187,7 @@ public struct LocalImportView: View {
                         // a full-size copy behind in the temp folder.
                         _ = try? await localMediaService.importTemporaryVideo(from: movie.url)
                     }
+                    selectedPhotoItem = nil
                 }
             }
         }

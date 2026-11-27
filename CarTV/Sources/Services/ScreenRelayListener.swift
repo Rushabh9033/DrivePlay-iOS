@@ -18,6 +18,8 @@ final class ScreenRelayListener {
 
     /// Called with the address of the extension's stream.
     var onStream: ((_ port: UInt16, _ token: String) -> Void)?
+    /// Called when the broadcast extension finishes streaming cleanly.
+    var onStop: ((_ token: String) -> Void)?
     /// Called when the listener cannot listen — the port is taken, or the
     /// system refuses the bind. Without it the app would wait for an
     /// announcement that can never arrive, with nothing to show for it.
@@ -85,6 +87,8 @@ final class ScreenRelayListener {
                     let line = String(text[text.startIndex..<newline])
                     if let announced = ScreenRelayEndpoint.parse(line) {
                         self.onStream?(announced.port, announced.token)
+                    } else if let stoppedToken = ScreenRelayEndpoint.parseStop(line) {
+                        self.onStop?(stoppedToken)
                     }
                     connection.cancel()
                     return

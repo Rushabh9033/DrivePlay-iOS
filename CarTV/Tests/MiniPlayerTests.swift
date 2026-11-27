@@ -89,4 +89,26 @@ final class MiniPlayerTests: XCTestCase {
         XCTAssertFalse(MiniPlayerSwipe.shouldMinimize(translation: CGSize(width: 10, height: -120)),
                        "a drag upwards is not a swipe down")
     }
+
+    /// Playing a channel from CarPlay without touching the phone must show
+    /// the YouTube-style minimised bar on the iPhone automatically, while still
+    /// keeping the offscreen video output attached for the car display.
+    func test_carplay_playback_shows_mini_player_bar_automatically_while_screenshare_stays_hidden() {
+        let manager = PlaybackManager()
+        manager.play(channel: channel("CarPlay News"), presentation: .hidden)
+
+        XCTAssertTrue(manager.showsMiniPlayer,
+                      "CarPlay playback should surface the minimised YouTube-style player bar on iPhone")
+        XCTAssertTrue(manager.hasVideoOutput,
+                      "offscreen output must stay attached while mini bar shows on iPhone")
+
+        manager.expandFromMiniBar()
+        XCTAssertEqual(manager.presentationMode, .docked)
+        XCTAssertFalse(manager.showsMiniPlayer)
+
+        // Screen share must never show a mini player bar of itself.
+        manager.playScreenShare(url: URL(string: "http://127.0.0.1:47311/tok/live.m3u8")!, title: "iPhone screen")
+        XCTAssertFalse(manager.showsMiniPlayer,
+                       "screen share must stay hidden on the phone to avoid recursive capture")
+    }
 }

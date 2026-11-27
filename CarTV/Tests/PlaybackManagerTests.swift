@@ -312,4 +312,22 @@ final class PlaybackManagerTests: XCTestCase {
         XCTAssertEqual(manager.presentationMode, .hidden,
                        "the phone must not show the video it is capturing")
     }
+
+    func test_app_stays_portrait_by_default_and_switches_to_landscape_only_for_fullscreen_video() {
+        let manager = PlaybackManager()
+        let channel = Channel(name: "Portrait Check",
+                              streamURL: URL(string: "https://example.com/live.m3u8")!)
+
+        manager.play(channel: channel, presentation: .docked)
+        XCTAssertEqual(AppDelegate.orientationLock, .portrait,
+                       "normal app UI and docked playback must stay locked to portrait")
+
+        manager.enterLandscapeFullscreen()
+        XCTAssertEqual(AppDelegate.orientationLock, [.landscapeLeft, .landscapeRight],
+                       "fullscreen video should unlock landscape orientations")
+
+        manager.exitLandscapeFullscreen()
+        XCTAssertEqual(AppDelegate.orientationLock, .portrait,
+                       "exiting fullscreen video must return the app to portrait lock")
+    }
 }

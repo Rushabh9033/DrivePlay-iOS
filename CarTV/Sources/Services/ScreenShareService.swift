@@ -56,6 +56,11 @@ final class DemoFrameSource {
     private static let size = ScreenFrameScaler.canvas
     private static let renderer = UIGraphicsImageRenderer(size: size)
     private static let context = CIContext(options: [.cacheIntermediates: false])
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return df
+    }()
 
     private let queue = DispatchQueue(label: "com.rushabh.cartvv.screenshare.demo")
     private let lock = NSLock()
@@ -67,13 +72,15 @@ final class DemoFrameSource {
             guard let self else { return }
             var frame = 0
             while self.isRunning {
-                if let buffer = Self.drawFrame(index: frame) {
-                    writer.append(
-                        pixelBuffer: buffer,
-                        presentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)
-                    )
+                autoreleasepool {
+                    if let buffer = Self.drawFrame(index: frame) {
+                        writer.append(
+                            pixelBuffer: buffer,
+                            presentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)
+                        )
+                    }
+                    frame += 1
                 }
-                frame += 1
                 Thread.sleep(forTimeInterval: 1.0 / 30.0)
             }
         }
@@ -91,28 +98,86 @@ final class DemoFrameSource {
         return running
     }
 
-    private static func drawFrame(index: Int) -> CVPixelBuffer? {
-        let image = renderer.image { context in
-            UIColor(red: 0.04, green: 0.06, blue: 0.11, alpha: 1).setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            // A bar that travels, so the picture really moves.
-            UIColor(red: 0.10, green: 1, blue: 0.53, alpha: 1).setFill()
-            let x = CGFloat(index * 6).truncatingRemainder(dividingBy: size.width + 160) - 80
-            context.fill(CGRect(x: x, y: 0, width: 80, height: size.height))
-            "DrivePlay\ndemo stream\nframe \(index)".draw(
-                in: CGRect(x: 60, y: 480, width: size.width - 120, height: 400),
-                withAttributes: [
-                    .font: UIFont.boldSystemFont(ofSize: 64),
+    public static func drawFrame(index: Int) -> CVPixelBuffer? {
+        autoreleasepool {
+            let image = renderer.image { context in
+                let totalWidth = size.width
+                let totalHeight = size.height
+
+                // 1. Top 67%: 7 equal SMPTE color bars (height: 480)
+                let topHeight: CGFloat = 480
+                let barWidth = totalWidth / 7.0
+                let colors: [UIColor] = [
+                    UIColor(red: 0.75, green: 0.75, blue: 0.75, alpha: 1.0), // 75% White/Gray
+                    UIColor(red: 0.75, green: 0.75, blue: 0.00, alpha: 1.0), // Yellow
+                    UIColor(red: 0.00, green: 0.75, blue: 0.75, alpha: 1.0), // Cyan
+                    UIColor(red: 0.00, green: 0.75, blue: 0.00, alpha: 1.0), // Green
+                    UIColor(red: 0.75, green: 0.00, blue: 0.75, alpha: 1.0), // Magenta
+                    UIColor(red: 0.75, green: 0.00, blue: 0.00, alpha: 1.0), // Red
+                    UIColor(red: 0.00, green: 0.00, blue: 0.75, alpha: 1.0)  // Blue
+                ]
+                for (i, color) in colors.enumerated() {
+                    color.setFill()
+                    context.fill(CGRect(x: CGFloat(i) * barWidth, y: 0, width: barWidth + 0.5, height: topHeight))
+                }
+
+                // 2. Middle 8%: Castellation bars (height: 60)
+                let midY: CGFloat = 480
+                let midHeight: CGFloat = 60
+                let midColors: [UIColor] = [
+                    UIColor(red: 0.00, green: 0.00, blue: 0.75, alpha: 1.0), // Blue
+                    UIColor.black,                                            // Black
+                    UIColor(red: 0.75, green: 0.00, blue: 0.75, alpha: 1.0), // Magenta
+                    UIColor.black,                                            // Black
+                    UIColor(red: 0.00, green: 0.75, blue: 0.75, alpha: 1.0), // Cyan
+                    UIColor.black,                                            // Black
+                    UIColor(red: 0.75, green: 0.75, blue: 0.75, alpha: 1.0)  // White
+                ]
+                for (i, color) in midColors.enumerated() {
+                    color.setFill()
+                    context.fill(CGRect(x: CGFloat(i) * barWidth, y: midY, width: barWidth + 0.5, height: midHeight))
+                }
+
+                // 3. Bottom 25%: Information panel (height: 180)
+                let botY: CGFloat = 540
+                let botHeight: CGFloat = 180
+                UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1.0).setFill()
+                context.fill(CGRect(x: 0, y: botY, width: totalWidth, height: botHeight))
+
+                // Digital Running Timestamp Overlay
+                let nowStr = dateFormatter.string(from: Date())
+                let timeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedSystemFont(ofSize: 36, weight: .bold),
                     .foregroundColor: UIColor.white
                 ]
-            )
-        }
+                nowStr.draw(in: CGRect(x: 40, y: botY + 16, width: 700, height: 44), withAttributes: timeAttrs)
 
-        guard let picture = CIImage(image: image) else { return nil }
-        // The scaler makes the buffer, so the demo picture is encoded exactly
-        // like a captured frame — same canvas, same pixel format, same
-        // IOSurface-backed allocation.
-        return ScreenFrameScaler.fit(picture, context: context)
+                // Technical metadata / frame count
+                let metaText = "FRAME: #\(String(format: "%06d", index)) | 30 FPS | H.264 BASELINE (yuv420p)"
+                let metaAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.monospacedSystemFont(ofSize: 20, weight: .bold),
+                    .foregroundColor: UIColor(red: 0.0, green: 0.82, blue: 0.40, alpha: 1.0)
+                ]
+                metaText.draw(in: CGRect(x: 40, y: botY + 68, width: 850, height: 28), withAttributes: metaAttrs)
+
+                let labelText = "DRIVEPLAY SMPTE TEST PATTERN (HLS LIVE LOOPBACK)"
+                let labelAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 18, weight: .semibold),
+                    .foregroundColor: UIColor.lightGray
+                ]
+                labelText.draw(in: CGRect(x: 40, y: botY + 102, width: 800, height: 24), withAttributes: labelAttrs)
+
+                // Animated Traveling Marker (Horizontal sweep across bottom)
+                let sweepWidth: CGFloat = 100
+                let sweepRange = max(100, totalWidth - sweepWidth - 80)
+                let sweepX = 40 + CGFloat((index * 16) % Int(sweepRange))
+                UIColor(red: 0.0, green: 0.85, blue: 1.0, alpha: 1.0).setFill()
+                context.fill(CGRect(x: sweepX, y: botY + 138, width: sweepWidth, height: 16))
+            }
+
+            guard let picture = CIImage(image: image) else { return nil }
+            return ScreenFrameScaler.fitYUV420(picture, context: context) ?? ScreenFrameScaler.fit(picture, context: context)
+        }
     }
 }
 
@@ -154,15 +219,19 @@ public final class ScreenShareService: ObservableObject {
     /// True while the demo picture is being shared instead of the real screen —
     /// this device cannot record it.
     public var isDemo: Bool { demo != nil }
+    /// True while an external Broadcast Extension (`ScreenRelay`) stream is active.
+    public var isRelayActive: Bool { activeRelayToken != nil }
 
     private var writer: LiveScreenWriter?
     private var server: ScreenStreamServer?
     private var demo: DemoFrameSource?
     /// The channel the broadcast extension announces its stream on.
     private let relay: ScreenRelayListener
+    private var activeRelayToken: String?
     private var port: UInt16?
     private var isCapturing = false
     private var isStopping = false
+    private let allowsDemoFallback: Bool
     /// The frame counter is touched by the capture's callback, which runs on
     /// ReplayKit's own thread — it is not main-actor state.
     private nonisolated(unsafe) let frameLock = NSLock()
@@ -185,9 +254,14 @@ public final class ScreenShareService: ObservableObject {
     /// The relay is a parameter so the failure path can be tested: a listener
     /// that cannot bind has to say so instead of waiting forever.
     init(relay: ScreenRelayListener = ScreenRelayListener(),
-         capture: @escaping CaptureStarter = ScreenShareService.replayKitCapture) {
+         capture: CaptureStarter? = nil,
+         allowsDemoFallback: Bool? = nil) {
         self.relay = relay
-        self.startCapture = capture
+        self.startCapture = capture ?? ScreenShareService.replayKitCapture
+        // Production builds on a real iPhone must NEVER silently replace a real
+        // screen share with the SMPTE demo pattern. Demo fallback is restricted
+        // to the Simulator or injected capture test seams.
+        self.allowsDemoFallback = allowsDemoFallback ?? (capture != nil || Self.startsDemoInsteadOfBroadcast)
     }
 
     /// The real capture: ReplayKit.
@@ -256,10 +330,13 @@ public final class ScreenShareService: ObservableObject {
                         self.tearDown()
                         return
                     }
-                    // This device has no screen to record — the Simulator, or a
-                    // device without a capturable display. The chain is the same,
-                    // only the source differs, so the demo picture takes over and
-                    // the share keeps working.
+                    guard self.allowsDemoFallback else {
+                        self.state = .failed("Screen recording ended before any frame arrived. Tap Broadcast iPhone Screen to mirror your full screen.")
+                        self.tearDown()
+                        return
+                    }
+                    // Simulator / injected test seam without a capturable display:
+                    // hand over to the synthetic frame source.
                     self.tearDown()
                     self.startDemo()
                 }
@@ -332,6 +409,9 @@ public final class ScreenShareService: ObservableObject {
         relay.onStream = { [weak self] port, token in
             Task { @MainActor in self?.playRelay(port: port, token: token) }
         }
+        relay.onStop = { [weak self] token in
+            Task { @MainActor in self?.handleRelayStopped(token: token) }
+        }
         relay.onFailure = { [weak self] error in
             Task { @MainActor in
                 self?.isWaitingForBroadcast = false
@@ -370,13 +450,26 @@ public final class ScreenShareService: ObservableObject {
         // The broadcast's stream replaces whatever was being shared.
         if demo != nil || isCapturing { stop() }
         guard let url = URL(string: "http://127.0.0.1:\(port)/\(token)/live.m3u8") else { return }
+        activeRelayToken = token
         isWaitingForBroadcast = false
         // The share is running, so the car is no longer waiting for one.
         pendingCarPage = nil
         playlistURL = url
+        if let address = LocalNetworkAddress.ipv4() {
+            networkPlaylistURL = URL(string: "http://\(address):\(port)/\(token)/live.m3u8")
+        } else {
+            networkPlaylistURL = nil
+        }
         state = .sharing
         // The car's screen shows what the app plays — so the app plays the stream.
         PlaybackManager.shared.playScreenShare(url: url, title: "iPhone screen")
+    }
+
+    private func handleRelayStopped(token: String) {
+        guard activeRelayToken == token else { return }
+        activeRelayToken = nil
+        tearDown()
+        isWaitingForBroadcast = true
     }
 
     public func stop() {
@@ -431,6 +524,7 @@ public final class ScreenShareService: ObservableObject {
         server = nil
         // The relay keeps listening: the car is still connected, so the next
         // broadcast has to be picked up. It stops when the car disconnects.
+        activeRelayToken = nil
         port = nil
         isCapturing = false
         playlistURL = nil
@@ -505,11 +599,14 @@ enum LocalNetworkAddress {
         guard getifaddrs(&interfaces) == 0, let first = interfaces else { return nil }
         defer { freeifaddrs(interfaces) }
 
-        var found: String?
+        var preferredIP: String?
+        var linkLocalIP: String?
+
         for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
             let interface = pointer.pointee
-            let name = String(cString: interface.ifa_name)
-            guard name == "en0" || name == "en1" else { continue }
+            let flags = Int32(interface.ifa_flags)
+            guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING) else { continue }
+            guard (flags & IFF_LOOPBACK) == 0 else { continue }
             guard let address = interface.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             guard getnameinfo(
@@ -521,9 +618,14 @@ enum LocalNetworkAddress {
                 0,
                 NI_NUMERICHOST
             ) == 0 else { continue }
-            found = String(cString: host)
-            break
+            let ip = String(cString: host)
+            guard !ip.isEmpty && ip != "127.0.0.1" else { continue }
+            if ip.hasPrefix("169.254") {
+                linkLocalIP = ip
+            } else {
+                preferredIP = ip
+            }
         }
-        return found
+        return preferredIP ?? linkLocalIP
     }
 }
